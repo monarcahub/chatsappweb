@@ -237,3 +237,18 @@ export interface AIScheduleRule {
   updated_at?: string;
 }
 
+export type AccountUserRole = 'admin' | 'owner' | 'supervisor' | 'agent';
+
+export interface QuickReply {
+  id: string;
+  accountId: string;
+  name: string;
+  shortcut: string;
+  content: string;
+  isActive: boolean;
+  createdBy?: string | null;
+  updatedBy?: string | null;
+  createdAt?: string;
+  updatedAt?: string;
+}
+

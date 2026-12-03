@@ -62,6 +62,13 @@ import { AudioPlayer } from './AudioPlayer';
 import { WhatsAppFormattedText, applyWhatsAppFormatting } from '../utils/whatsappFormatter';
 import { WhatsAppFormatToolbar } from './WhatsAppFormatToolbar';
 import { TelegramIcon } from './TelegramIcon';
+import { QuickReply } from '../types';
+import { QuickRepliesMenu } from './QuickRepliesMenu';
+import {
+  detectSlashTrigger,
+  filterQuickReplies,
+  SlashTriggerMatch,
+} from '../utils/quickReplies';
 
 interface ChatAreaProps {
   conversation: Conversation | null;
@@ -87,6 +94,14 @@ interface ChatAreaProps {
   onAddTag?: (tag: Tag) => void;
   onRemoveTag?: (tagId: string) => void;
   onCreateCustomTag?: (name: string, color?: string) => Tag;
+  quickReplies?: QuickReply[];
+  quickRepliesTotalCount?: number;
+  isQuickRepliesLoading?: boolean;
+  quickRepliesError?: string | null;
+  canManageQuickReplies?: boolean;
+  onEnsureQuickRepliesFresh?: (accountId?: string | null) => void;
+  onRetryQuickReplies?: (accountId: string) => void;
+  onOpenQuickRepliesManager?: (accountId?: string, startCreate?: boolean) => void;
 }
 
 export const ChatArea: React.FC<ChatAreaProps> = ({
@@ -108,9 +123,20 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   onAddTag,
   onRemoveTag,
   onCreateCustomTag,
+  quickReplies = [],
+  quickRepliesTotalCount = 0,
+  isQuickRepliesLoading = false,
+  quickRepliesError = null,
+  canManageQuickReplies = false,
+  onEnsureQuickRepliesFresh,
+  onRetryQuickReplies,
+  onOpenQuickRepliesManager,
 }) => {
   const [inputText, setInputText] = useState('');
   const [textSelection, setTextSelection] = useState<{ start: number; end: number } | null>(null);
+  const [slashMatch, setSlashMatch] = useState<SlashTriggerMatch | null>(null);
+  const [isSlashMenuDismissed, setIsSlashMenuDismissed] = useState(false);
+  const [quickReplyActiveIndex, setQuickReplyActiveIndex] = useState(0);
   const [showTranscriptionMap, setShowTranscriptionMap] = useState<Record<string, boolean>>({});
   const [isCreatingNewTagInModal, setIsCreatingNewTagInModal] = useState(false);
   const [newTagNameModal, setNewTagNameModal] = useState('');
@@ -358,6 +384,9 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     setSearchQuery('');
     setIsSelectionMode(false);
     setSelectedMessageIds([]);
+    setSlashMatch(null);
+    setIsSlashMenuDismissed(false);
+    setQuickReplyActiveIndex(0);
 
     // Trava e reseta a janela do navegador no topo absoluto ao abrir conversa
     if (typeof window !== 'undefined') {
@@ -552,14 +581,131 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     showToast('Áudio enviado com sucesso!');
   };
 
+  const filteredQuickReplies = React.useMemo(() => {
+    if (!slashMatch) return [];
+    return filterQuickReplies(quickReplies, slashMatch.query);
+  }, [quickReplies, slashMatch]);
+
+  const isQuickReplyMenuOpen = Boolean(slashMatch && !isSlashMenuDismissed);
+
+  const clampedQuickReplyIndex =
+    filteredQuickReplies.length > 0
+      ? Math.max(0, Math.min(quickReplyActiveIndex, filteredQuickReplies.length - 1))
+      : 0;
+
+  useEffect(() => {
+    setQuickReplyActiveIndex(0);
+  }, [slashMatch?.query, conversation?.id]);
+
+  // Revalidação leve sob demanda (respeita TTL de 60s) ao abrir o menu "/"
+  useEffect(() => {
+    if (isQuickReplyMenuOpen && conversation?.accountId) {
+      onEnsureQuickRepliesFresh?.(conversation.accountId);
+    }
+  }, [isQuickReplyMenuOpen, conversation?.accountId, onEnsureQuickRepliesFresh]);
+
+  const evaluateSlashTrigger = useCallback(
+    (
+      value: string,
+      selectionStart: number,
+      selectionEnd: number,
+      resetDismiss: boolean
+    ) => {
+      if (selectionStart !== selectionEnd) {
+        setSlashMatch(null);
+        return;
+      }
+
+      const detected = detectSlashTrigger(value, selectionStart);
+      if (!detected) {
+        setSlashMatch(null);
+        setIsSlashMenuDismissed(false);
+        return;
+      }
+
+      setSlashMatch(detected);
+      if (resetDismiss) {
+        setIsSlashMenuDismissed(false);
+      }
+    },
+    []
+  );
+
+  const handleSelectQuickReply = useCallback(
+    (item: QuickReply) => {
+      const textarea = textareaRef.current;
+      const cursor = textarea?.selectionStart ?? inputText.length;
+      const activeMatch = slashMatch || detectSlashTrigger(inputText, cursor);
+      if (!activeMatch) return;
+
+      const before = inputText.slice(0, activeMatch.startIndex);
+      const after = inputText.slice(activeMatch.endIndex);
+      const nextText = `${before}${item.content}${after}`;
+      const nextCursor = activeMatch.startIndex + item.content.length;
+
+      setInputText(nextText);
+      setSlashMatch(null);
+      setIsSlashMenuDismissed(false);
+      setQuickReplyActiveIndex(0);
+      setTextSelection(null);
+
+      setTimeout(() => {
+        if (textareaRef.current) {
+          textareaRef.current.focus();
+          textareaRef.current.setSelectionRange(nextCursor, nextCursor);
+        }
+      }, 0);
+    },
+    [inputText, slashMatch]
+  );
+
   const handleSend = () => {
     if (!inputText.trim()) return;
     onSendMessage(inputText.trim(), 'text');
     setInputText('');
     setTextSelection(null);
+    setSlashMatch(null);
+    setIsSlashMenuDismissed(false);
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (isQuickReplyMenuOpen) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        if (filteredQuickReplies.length > 0) {
+          setQuickReplyActiveIndex((prev) => (prev + 1) % filteredQuickReplies.length);
+        }
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        if (filteredQuickReplies.length > 0) {
+          setQuickReplyActiveIndex(
+            (prev) => (prev - 1 + filteredQuickReplies.length) % filteredQuickReplies.length
+          );
+        }
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setIsSlashMenuDismissed(true);
+        return;
+      }
+      if ((e.key === 'Enter' && !e.shiftKey) || e.key === 'Tab') {
+        if (e.key === 'Enter' || filteredQuickReplies.length > 0) {
+          e.preventDefault();
+        }
+        if (filteredQuickReplies.length > 0) {
+          const target = filteredQuickReplies[clampedQuickReplyIndex];
+          if (target) {
+            handleSelectQuickReply(target);
+          }
+        }
+        return;
+      }
+    }
+
     // Atalho: Ctrl+B ou Cmd+B para Negrito (*texto*)
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') {
       e.preventDefault();
@@ -2230,10 +2376,34 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
 
       {/* Chat Input Bar */}
       <div
-        className={`px-3 sm:px-4 py-2 flex items-end gap-2 border-t z-20 shrink-0 ${
+        className={`relative px-3 sm:px-4 py-2 flex items-end gap-2 border-t z-20 shrink-0 ${
           darkMode ? 'bg-[#202c33] border-[#222e35]' : 'bg-[#f0f2f5] border-[#e9edef]'
         }`}
       >
+        <QuickRepliesMenu
+          isOpen={isQuickReplyMenuOpen}
+          darkMode={darkMode}
+          query={slashMatch?.query || ''}
+          items={filteredQuickReplies}
+          totalActiveCount={quickReplies.length}
+          totalAccountCount={quickRepliesTotalCount}
+          activeIndex={clampedQuickReplyIndex}
+          isLoading={isQuickRepliesLoading}
+          error={quickRepliesError}
+          canManage={canManageQuickReplies}
+          onChangeActiveIndex={setQuickReplyActiveIndex}
+          onSelect={handleSelectQuickReply}
+          onClose={() => setIsSlashMenuDismissed(true)}
+          onOpenManager={(startCreate = false) => {
+            setIsSlashMenuDismissed(true);
+            onOpenQuickRepliesManager?.(conversation?.accountId, startCreate);
+          }}
+          onRetry={
+            conversation?.accountId && onRetryQuickReplies
+              ? () => onRetryQuickReplies(conversation.accountId!)
+              : undefined
+          }
+        />
         <div className="flex items-center gap-1 text-[#8696a0] pb-1 relative">
           <button
             type="button"
@@ -2383,17 +2553,51 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
             id="chat-input-textarea"
             value={inputText}
             onChange={(e) => {
-              setInputText(e.target.value);
+              const nextVal = e.target.value;
+              setInputText(nextVal);
               updateSelectionState();
+              evaluateSlashTrigger(
+                nextVal,
+                e.target.selectionStart ?? nextVal.length,
+                e.target.selectionEnd ?? nextVal.length,
+                true
+              );
+            }}
+            onClick={(e) => {
+              const target = e.currentTarget;
+              evaluateSlashTrigger(
+                target.value,
+                target.selectionStart ?? target.value.length,
+                target.selectionEnd ?? target.value.length,
+                false
+              );
             }}
             onSelect={updateSelectionState}
-            onKeyUp={updateSelectionState}
+            onKeyUp={(e) => {
+              updateSelectionState();
+              if (
+                e.key === 'ArrowUp' ||
+                e.key === 'ArrowDown' ||
+                e.key === 'Escape' ||
+                e.key === 'Enter' ||
+                e.key === 'Tab'
+              ) {
+                return;
+              }
+              const target = e.currentTarget;
+              evaluateSlashTrigger(
+                target.value,
+                target.selectionStart ?? target.value.length,
+                target.selectionEnd ?? target.value.length,
+                false
+              );
+            }}
             onMouseUp={updateSelectionState}
             onKeyDown={handleKeyDown}
             placeholder={
               convStatus === 'ai'
                 ? 'Digite uma mensagem (Você assumirá o atendimento automaticamente)...'
-                : 'Digite uma mensagem...'
+                : 'Digite uma mensagem ou "/" para respostas rápidas...'
             }
             rows={1}
             className={`w-full py-2.5 px-3.5 rounded-lg text-sm outline-none resize-none leading-relaxed transition-[height] duration-75 overflow-y-auto max-h-[220px] [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden ${

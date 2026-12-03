@@ -20,6 +20,8 @@ import { OnboardingScreen } from './components/OnboardingScreen';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { useSupabaseChat } from './hooks/useSupabaseChat';
 import { useSubscriptionStatus } from './hooks/useSubscriptionStatus';
+import { useQuickReplies } from './hooks/useQuickReplies';
+import { QuickRepliesManagerModal } from './components/QuickRepliesManagerModal';
 import { ChannelType, Tag, ToolsSection } from './types';
 import { INITIAL_TAGS } from './data/mockData';
 import { supabase, isSupabaseConfigured, ensureSupabaseConfig } from './lib/supabase';
@@ -170,6 +172,38 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
     realtimeLatencyMs,
     reloadSupabaseData,
   } = useSupabaseChat(null, currentAccount?.id || '', user, availableAccounts);
+
+  const {
+    ensureFreshForAccount: ensureQuickRepliesFresh,
+    refreshAccountQuickReplies,
+    getQuickRepliesForAccount,
+    isLoadingAccount: isQuickRepliesLoadingAccount,
+    getErrorForAccount: getQuickRepliesErrorAccount,
+    canManageAccount: canManageQuickRepliesAccount,
+    createQuickReply,
+    updateQuickReply,
+    toggleQuickReplyActive,
+    deleteQuickReply,
+  } = useQuickReplies(
+    currentAccount?.id || '',
+    user,
+    availableAccounts,
+    Boolean(user?.id)
+  );
+
+  const [quickRepliesManagerState, setQuickRepliesManagerState] = useState<{
+    isOpen: boolean;
+    accountId?: string;
+    startCreate?: boolean;
+  }>({ isOpen: false });
+
+  const openQuickRepliesManager = (accountId?: string, startCreate = false) => {
+    setQuickRepliesManagerState({
+      isOpen: true,
+      accountId: accountId || (currentAccount?.id !== 'all' ? currentAccount?.id : undefined),
+      startCreate,
+    });
+  };
 
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedFilter, setSelectedFilter] = useState<'all' | 'unread' | 'favorites' | 'groups'>('all');
@@ -502,6 +536,9 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
   const isCallsNoticeOpenRef = useRef(isCallsNoticeOpen);
   isCallsNoticeOpenRef.current = isCallsNoticeOpen;
 
+  const isQuickRepliesManagerOpenRef = useRef(quickRepliesManagerState.isOpen);
+  isQuickRepliesManagerOpenRef.current = quickRepliesManagerState.isOpen;
+
   const activeRailTabRef = useRef(activeRailTab);
   activeRailTabRef.current = activeRailTab;
 
@@ -538,6 +575,11 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
       }
       if (isCallsNoticeOpenRef.current) {
         setIsCallsNoticeOpen(false);
+        setTimeout(() => { isNavigatingBackRef.current = false; }, 50);
+        return;
+      }
+      if (isQuickRepliesManagerOpenRef.current) {
+        setQuickRepliesManagerState({ isOpen: false });
         setTimeout(() => { isNavigatingBackRef.current = false; }, 50);
         return;
       }
@@ -635,12 +677,12 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
 
   // Sincroniza abertura de modais no mobile
   useEffect(() => {
-    if (isMobile && (isProfileOpen || isNewChatModalOpen || isAIBrainOpen || isArchitectureModalOpen || isCallsNoticeOpen)) {
+    if (isMobile && (isProfileOpen || isNewChatModalOpen || isAIBrainOpen || isArchitectureModalOpen || isCallsNoticeOpen || quickRepliesManagerState.isOpen)) {
       if (!isNavigatingBackRef.current && window.history.state?.chatsApp !== 'modal') {
         window.history.pushState({ chatsApp: 'modal' }, '');
       }
     }
-  }, [isMobile, isProfileOpen, isNewChatModalOpen, isAIBrainOpen, isArchitectureModalOpen, isCallsNoticeOpen]);
+  }, [isMobile, isProfileOpen, isNewChatModalOpen, isAIBrainOpen, isArchitectureModalOpen, isCallsNoticeOpen, quickRepliesManagerState.isOpen]);
 
   // Ação ao clicar no botão Voltar (<) dentro do cabeçalho da conversa
   const handleBackToConversations = () => {
@@ -765,6 +807,7 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
               onOpenProfile={() => setIsProfileOpen(true)}
               onOpenSubscription={handleOpenSubscription}
               subscriptionStatus={subscriptionStatus}
+              onOpenQuickRepliesManager={() => openQuickRepliesManager()}
             />
           ) : isMobile &&
             channelsCount === 0 &&
@@ -885,6 +928,16 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
               onAddTag={(tag) => selectedConversation && addTag(selectedConversation.id, tag)}
               onRemoveTag={(tagId) => selectedConversation && removeTag(selectedConversation.id, tagId)}
               onCreateCustomTag={createCustomTag}
+              quickReplies={getQuickRepliesForAccount(selectedConversation?.accountId, true)}
+              quickRepliesTotalCount={
+                getQuickRepliesForAccount(selectedConversation?.accountId, false).length
+              }
+              isQuickRepliesLoading={isQuickRepliesLoadingAccount(selectedConversation?.accountId)}
+              quickRepliesError={getQuickRepliesErrorAccount(selectedConversation?.accountId)}
+              canManageQuickReplies={canManageQuickRepliesAccount(selectedConversation?.accountId)}
+              onEnsureQuickRepliesFresh={ensureQuickRepliesFresh}
+              onRetryQuickReplies={(accountId) => void refreshAccountQuickReplies(accountId)}
+              onOpenQuickRepliesManager={openQuickRepliesManager}
             />
           )}
         </div>
@@ -987,6 +1040,27 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
         onUnlock={() => setIsAppLocked(false)}
         onLogout={onLogout}
         darkMode={darkMode}
+      />
+
+      {/* Gerenciador de Respostas Rápidas (Ferramentas Comerciais) */}
+      <QuickRepliesManagerModal
+        isOpen={quickRepliesManagerState.isOpen}
+        onClose={() => setQuickRepliesManagerState({ isOpen: false })}
+        darkMode={darkMode}
+        currentAccount={currentAccount}
+        availableAccounts={availableAccounts}
+        initialAccountId={quickRepliesManagerState.accountId}
+        initialStartCreate={quickRepliesManagerState.startCreate}
+        ensureFreshForAccount={ensureQuickRepliesFresh}
+        refreshAccountQuickReplies={refreshAccountQuickReplies}
+        getQuickRepliesForAccount={getQuickRepliesForAccount}
+        isLoadingAccount={isQuickRepliesLoadingAccount}
+        getErrorForAccount={getQuickRepliesErrorAccount}
+        canManageAccount={canManageQuickRepliesAccount}
+        onCreateQuickReply={createQuickReply}
+        onUpdateQuickReply={updateQuickReply}
+        onToggleQuickReplyActive={toggleQuickReplyActive}
+        onDeleteQuickReply={deleteQuickReply}
       />
 
       {/* Floating In-App New Message Notification Popup (Posicionado na parte inferior sem bloquear a barra de digitação) */}

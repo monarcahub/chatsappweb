@@ -50,6 +50,7 @@ interface SettingsSidebarProps {
   onOpenProfile?: () => void;
   onOpenSubscription?: () => void;
   subscriptionStatus?: AccountSubscriptionStatus | null;
+  onOpenQuickRepliesManager?: () => void;
 }
 
 type SettingModalType =
@@ -77,6 +78,7 @@ export const SettingsSidebar: React.FC<SettingsSidebarProps> = ({
   onOpenProfile,
   onOpenSubscription,
   subscriptionStatus,
+  onOpenQuickRepliesManager,
 }) => {
   const { updateUserProfile } = useAuth();
   const [searchQuery, setSearchQuery] = useState('');
@@ -100,11 +102,15 @@ export const SettingsSidebar: React.FC<SettingsSidebarProps> = ({
     {
       id: 'commercial_tools' as SettingModalType,
       title: 'Ferramentas comerciais',
-      description: 'Respostas rápidas, etiquetas, catálogo',
+      description: 'Respostas rápidas (/), atalhos da equipe',
       icon: Store,
       onClick: () => {
-        if (onOpenCRM) onOpenCRM();
-        setActiveModal('commercial_tools');
+        if (onOpenQuickRepliesManager) {
+          onOpenQuickRepliesManager();
+        } else {
+          if (onOpenCRM) onOpenCRM();
+          setActiveModal('commercial_tools');
+        }
       },
     },
     ...(onOpenSubscription
