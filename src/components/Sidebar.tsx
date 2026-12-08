@@ -28,6 +28,7 @@ import {
   ArrowLeft,
   Filter,
   Sparkles,
+  AlertCircle,
 } from 'lucide-react';
 import { Conversation, ChannelType, ConversationStatus, Account, CRMStage, AccountSubscriptionStatus } from '../types';
 
@@ -743,32 +744,55 @@ export const Sidebar: React.FC<SidebarProps> = ({
       </div>
 
       {/* Discreet Trial Indicator Bar (Only for accounts in trial, never for legacy_grandfathered) */}
-      {subscriptionStatus && subscriptionStatus.isTrial && !subscriptionStatus.isLegacy && (
-        <button
-          id="sidebar-trial-status-bar"
-          type="button"
-          onClick={onOpenSubscription}
-          className={`w-full px-3.5 py-2 border-b flex items-center justify-between gap-2 text-[11px] transition-colors cursor-pointer text-left shrink-0 ${
-            darkMode
-              ? 'bg-[#182229] hover:bg-[#1f2c34] border-[#222e35] text-[#aebac1]'
-              : 'bg-emerald-50/70 hover:bg-emerald-100/70 border-[#e9edef] text-[#3b4a54]'
-          }`}
-        >
-          <div className="flex items-center gap-1.5 min-w-0">
-            <Sparkles className="w-3.5 h-3.5 text-[#00a884] shrink-0" />
-            <span className="truncate font-medium">
-              {subscriptionStatus.isExpired
-                ? 'Avaliação encerrada'
-                : subscriptionStatus.daysRemaining !== null
-                ? `Trial: ${subscriptionStatus.daysRemaining} ${subscriptionStatus.daysRemaining === 1 ? 'dia restante' : 'dias restantes'}`
-                : 'Avaliação gratuita ativa'}
-              {subscriptionStatus.aiQuota !== null &&
-                ` • IA ${subscriptionStatus.aiEffectiveConsumed}/${subscriptionStatus.aiQuota}`}
+      {subscriptionStatus && subscriptionStatus.isTrial && !subscriptionStatus.isLegacy && (() => {
+        const isTrialExpired = subscriptionStatus.isExpired || subscriptionStatus.daysRemaining === 0;
+        return (
+          <button
+            id="sidebar-trial-status-bar"
+            type="button"
+            onClick={onOpenSubscription}
+            className={`w-full px-3.5 py-2 border-b flex items-center justify-between gap-2 text-[11px] transition-colors cursor-pointer text-left shrink-0 ${
+              isTrialExpired
+                ? darkMode
+                  ? 'bg-rose-950/40 hover:bg-rose-950/60 border-rose-500/35 text-rose-200'
+                  : 'bg-rose-50 hover:bg-rose-100/80 border-rose-200 text-rose-800'
+                : darkMode
+                ? 'bg-[#182229] hover:bg-[#1f2c34] border-[#222e35] text-[#aebac1]'
+                : 'bg-emerald-50/70 hover:bg-emerald-100/70 border-[#e9edef] text-[#3b4a54]'
+            }`}
+          >
+            <div className="flex items-center gap-1.5 min-w-0">
+              {isTrialExpired ? (
+                <AlertCircle className={`w-3.5 h-3.5 shrink-0 ${darkMode ? 'text-rose-400' : 'text-rose-600'}`} />
+              ) : (
+                <Sparkles className="w-3.5 h-3.5 text-[#00a884] shrink-0" />
+              )}
+              <span className={`truncate font-medium ${isTrialExpired ? (darkMode ? 'text-rose-300 font-semibold' : 'text-rose-700 font-semibold') : ''}`}>
+                {isTrialExpired
+                  ? 'Sua avaliação acabou • Assine para voltar a usar'
+                  : subscriptionStatus.daysRemaining !== null
+                  ? `Trial: ${subscriptionStatus.daysRemaining} ${subscriptionStatus.daysRemaining === 1 ? 'dia restante' : 'dias restantes'}${
+                      subscriptionStatus.aiQuota !== null
+                        ? ` • IA ${subscriptionStatus.aiEffectiveConsumed}/${subscriptionStatus.aiQuota}`
+                        : ''
+                    }`
+                  : `Avaliação gratuita ativa${
+                      subscriptionStatus.aiQuota !== null
+                        ? ` • IA ${subscriptionStatus.aiEffectiveConsumed}/${subscriptionStatus.aiQuota}`
+                        : ''
+                    }`}
+              </span>
+            </div>
+            <span
+              className={`font-semibold shrink-0 ${
+                isTrialExpired ? (darkMode ? 'text-rose-400' : 'text-rose-600') : 'text-[#00a884]'
+              }`}
+            >
+              {isTrialExpired ? 'Assinar' : 'Assinatura'}
             </span>
-          </div>
-          <span className="text-[#00a884] font-semibold shrink-0">Assinatura</span>
-        </button>
-      )}
+          </button>
+        );
+      })()}
 
       {/* Floating toast notification */}
       {toastMessage && (

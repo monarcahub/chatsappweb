@@ -761,6 +761,8 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
             <StatusSidebar
               darkMode={darkMode}
               onBackToChats={() => setActiveRailTab('chats')}
+              subscriptionStatus={subscriptionStatus}
+              onOpenSubscription={handleOpenSubscription}
             />
           ) : activeRailTab === 'connections' || activeRailTab === 'channels' ? (
             <ChannelsSidebar

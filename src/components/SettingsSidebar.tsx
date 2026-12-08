@@ -90,8 +90,21 @@ export const SettingsSidebar: React.FC<SettingsSidebarProps> = ({
   const [isEditingAvatar, setIsEditingAvatar] = useState(false);
   const [avatarUrlInput, setAvatarUrlInput] = useState('');
 
+  const isTrialExpired = Boolean(
+    subscriptionStatus?.isTrial &&
+      !subscriptionStatus?.isLegacy &&
+      (subscriptionStatus.isExpired || subscriptionStatus.daysRemaining === 0)
+  );
+
   // Settings items matching the screenshot
-  const settingsItems = [
+  const settingsItems: Array<{
+    id: SettingModalType;
+    title: string;
+    description: string;
+    icon: React.ComponentType<{ className?: string }>;
+    onClick: () => void;
+    isExpiredAlert?: boolean;
+  }> = [
     {
       id: 'tenants' as SettingModalType,
       title: 'Empresas & Clientes',
@@ -118,11 +131,14 @@ export const SettingsSidebar: React.FC<SettingsSidebarProps> = ({
           {
             id: 'subscription' as SettingModalType,
             title: 'Minha assinatura',
-            description: subscriptionStatus?.isTrial
+            description: isTrialExpired
+              ? 'Sua avaliação acabou • Assine para voltar a usar'
+              : subscriptionStatus?.isTrial
               ? `${subscriptionStatus.planName} • ${subscriptionStatus.daysRemaining ?? 7}d restantes`
               : subscriptionStatus?.isLegacy
               ? 'Operação ativa da empresa'
               : 'Plano, franquia de IA e canais',
+            isExpiredAlert: isTrialExpired,
             icon: CreditCard,
             onClick: () => onOpenSubscription(),
           },
@@ -349,14 +365,32 @@ export const SettingsSidebar: React.FC<SettingsSidebarProps> = ({
                   darkMode ? 'hover:bg-[#202c33]' : 'hover:bg-gray-100'
                 }`}
               >
-                <div className={`shrink-0 ${darkMode ? 'text-[#8696a0]' : 'text-[#54656f]'}`}>
+                <div
+                  className={`shrink-0 ${
+                    item.isExpiredAlert
+                      ? darkMode
+                        ? 'text-rose-400'
+                        : 'text-rose-600'
+                      : darkMode
+                      ? 'text-[#8696a0]'
+                      : 'text-[#54656f]'
+                  }`}
+                >
                   <Icon className="w-5 h-5" />
                 </div>
                 <div className="flex-1 min-w-0">
                   <div className={`font-medium text-sm leading-tight ${darkMode ? 'text-[#e9edef]' : 'text-[#111b21]'}`}>
                     {item.title}
                   </div>
-                  <div className="text-xs text-[#8696a0] truncate mt-0.5">
+                  <div
+                    className={`text-xs mt-0.5 ${
+                      item.isExpiredAlert
+                        ? darkMode
+                          ? 'text-rose-400 font-semibold leading-snug'
+                          : 'text-rose-600 font-semibold leading-snug'
+                        : 'text-[#8696a0] truncate'
+                    }`}
+                  >
                     {item.description}
                   </div>
                 </div>

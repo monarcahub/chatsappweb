@@ -464,8 +464,8 @@ export function useSubscriptionStatus(accountId?: string | null): UseSubscriptio
               raw.isExpired === true ||
               status === 'expired' ||
               (isTrial &&
-                trialEndsAt !== null &&
-                (daysRemaining === 0 || new Date(trialEndsAt).getTime() <= Date.now())));
+                (daysRemaining === 0 ||
+                  (trialEndsAt !== null && new Date(trialEndsAt).getTime() <= Date.now()))));
 
           const isQuotaExhausted =
             !isLegacy &&

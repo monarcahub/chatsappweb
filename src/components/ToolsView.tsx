@@ -333,21 +333,6 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
 
       {/* Main Content Area */}
       <div className="flex-1 overflow-y-auto p-4 space-y-4 pb-20">
-        {/* Banner de Isolamento Multi-empresa */}
-        <div
-          className={`p-3 rounded-xl border flex items-start gap-2.5 text-xs ${
-            darkMode ? 'bg-[#202c33]/80 border-[#2f3b43] text-[#aebac1]' : 'bg-emerald-50/70 border-emerald-200 text-emerald-950'
-          }`}
-        >
-          <ShieldCheck className="w-4 h-4 text-[#00a884] shrink-0 mt-0.5" />
-          <div className="flex-1">
-            <span className="font-bold text-[#00a884]">Ambiente Isolado por Empresa:</span>{' '}
-            <span>
-              Todos os dados e métricas apresentados são estritamente auditados e vinculados à empresa{' '}
-              <strong className="text-white font-semibold">{currentAccount?.name}</strong>.
-            </span>
-          </div>
-        </div>
 
         {/* =================================================================== */}
         {/* SEÇÃO 1: VISÃO GERAL DE CONSUMO                                     */}
@@ -672,28 +657,79 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
                   /* ========================================================= */
                   /* CASO 2: CONTA EM PERÍODO DE AVALIAÇÃO (trial_7d)          */
                   /* ========================================================= */
+                  (() => {
+                    const isTrialExpired =
+                      subscriptionStatus.isExpired || subscriptionStatus.daysRemaining === 0;
+                    return (
                   <>
+                    {isTrialExpired && (
+                      <div
+                        id="subscription-trial-expired-alert"
+                        className={`p-4 rounded-2xl border flex items-start gap-3 ${
+                          darkMode
+                            ? 'bg-rose-950/35 border-rose-500/40 text-rose-100'
+                            : 'bg-rose-50 border-rose-200 text-rose-900'
+                        }`}
+                      >
+                        <AlertCircle
+                          className={`w-5 h-5 shrink-0 mt-0.5 ${
+                            darkMode ? 'text-rose-400' : 'text-rose-600'
+                          }`}
+                        />
+                        <div className="space-y-1 text-xs">
+                          <h4
+                            className={`font-bold text-sm ${
+                              darkMode ? 'text-rose-400' : 'text-rose-600'
+                            }`}
+                          >
+                            Sua avaliação acabou
+                          </h4>
+                          <p className="leading-relaxed">
+                            O prazo de teste grátis de 7 dias expirou. Para voltar a usar os canais, atendimentos e recursos da plataforma, é necessário assinar um plano.
+                          </p>
+                        </div>
+                      </div>
+                    )}
+
                     <div
                       id="subscription-trial-card"
                       className={`p-5 rounded-2xl border relative overflow-hidden ${
-                        darkMode
+                        isTrialExpired
+                          ? darkMode
+                            ? 'bg-gradient-to-br from-[#202c33] to-rose-950/20 border-rose-500/40'
+                            : 'bg-gradient-to-br from-white to-rose-50/40 border-rose-300'
+                          : darkMode
                           ? 'bg-gradient-to-br from-[#202c33] to-[#182229] border-[#00a884]/40'
                           : 'bg-gradient-to-br from-white to-gray-50 border-[#00a884]/30'
                       }`}
                     >
                       <div className="flex items-start justify-between gap-3 mb-4 flex-wrap">
                         <div>
-                          <span className="px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider bg-[#00a884]/20 text-[#00a884] border border-[#00a884]/30 inline-block mb-1.5">
+                          <span
+                            className={`px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider border inline-block mb-1.5 ${
+                              isTrialExpired
+                                ? darkMode
+                                  ? 'bg-rose-500/15 text-rose-400 border-rose-500/30'
+                                  : 'bg-rose-100 text-rose-700 border-rose-200'
+                                : 'bg-[#00a884]/20 text-[#00a884] border-[#00a884]/30'
+                            }`}
+                          >
                             Avaliação Gratuita
                           </span>
                           <h3 className="text-xl font-bold">{subscriptionStatus.planName}</h3>
                           <p className="text-xs text-[#8696a0]">Empresa: {currentAccount?.name}</p>
                         </div>
 
-                        {subscriptionStatus.isExpired ? (
-                          <span className="px-2.5 py-1 rounded-full text-xs font-semibold bg-rose-500/20 text-rose-400 border border-rose-500/30 flex items-center gap-1 shrink-0">
+                        {isTrialExpired ? (
+                          <span
+                            className={`px-2.5 py-1 rounded-full text-xs font-semibold border flex items-center gap-1 shrink-0 ${
+                              darkMode
+                                ? 'bg-rose-500/20 text-rose-400 border-rose-500/30'
+                                : 'bg-rose-100 text-rose-600 border-rose-300'
+                            }`}
+                          >
                             <AlertCircle className="w-3.5 h-3.5" />
-                            <span>Avaliação Encerrada</span>
+                            <span>Sua avaliação acabou</span>
                           </span>
                         ) : subscriptionStatus.isQuotaExhausted ? (
                           <span className="px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-500/20 text-amber-400 border border-amber-500/30 flex items-center gap-1 shrink-0">
@@ -734,9 +770,17 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
                         </div>
                         <div>
                           <span className="text-[#8696a0] block">Tempo Restante:</span>
-                          <span className="font-semibold text-[#00a884]">
-                            {subscriptionStatus.isExpired || subscriptionStatus.daysRemaining === 0
-                              ? 'Período encerrado'
+                          <span
+                            className={`font-semibold ${
+                              isTrialExpired
+                                ? darkMode
+                                  ? 'text-rose-400'
+                                  : 'text-rose-600'
+                                : 'text-[#00a884]'
+                            }`}
+                          >
+                            {isTrialExpired
+                              ? 'Sua avaliação acabou'
                               : subscriptionStatus.daysRemaining !== null
                               ? `${subscriptionStatus.daysRemaining} ${subscriptionStatus.daysRemaining === 1 ? 'dia restante' : 'dias restantes'}`
                               : '7 dias'}
@@ -822,6 +866,8 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
                       </ul>
                     </div>
                   </>
+                    );
+                  })()
                 ) : !subscriptionStatus || !subscriptionStatus.hasSubscription || Boolean(subscriptionError) ? (
                   /* ========================================================= */
                   /* CASO INDISPONÍVEL / NÃO CONFIRMADO (SEM FALSO POSITIVO)   */
@@ -888,10 +934,17 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
                         </h3>
                         <p className="text-xs text-[#8696a0]">Empresa: {currentAccount?.name}</p>
                       </div>
-                      <span className="px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 flex items-center gap-1 shrink-0">
-                        <CheckCircle2 className="w-3.5 h-3.5" />
-                        <span>Ativo</span>
-                      </span>
+                      {subscriptionStatus?.isExpired ? (
+                        <span className="px-2.5 py-1 rounded-full text-xs font-semibold bg-rose-500/20 text-rose-400 border border-rose-500/30 flex items-center gap-1 shrink-0">
+                          <AlertCircle className="w-3.5 h-3.5" />
+                          <span>Assinatura Expirada</span>
+                        </span>
+                      ) : (
+                        <span className="px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 flex items-center gap-1 shrink-0">
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          <span>Ativo</span>
+                        </span>
+                      )}
                     </div>
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs pt-3 border-t border-gray-700/30">
@@ -931,14 +984,32 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
                 {/* Upgrade / Contratação de Plano (sem gateway nesta etapa) */}
                 {subscriptionStatus && !subscriptionStatus.isLegacy && (
                   <div
-                    className={`p-4 rounded-xl border border-dashed flex items-center justify-between gap-3 ${
-                      darkMode ? 'bg-[#202c33]/40 border-[#2f3b43]' : 'bg-white/40 border-[#e9edef]'
-                    }`}
+                    className={`p-4 rounded-xl border ${
+                      subscriptionStatus.isExpired || (subscriptionStatus.isTrial && subscriptionStatus.daysRemaining === 0)
+                        ? darkMode
+                          ? 'bg-rose-950/20 border-rose-500/35'
+                          : 'bg-rose-50/70 border-rose-200'
+                        : `border-dashed ${darkMode ? 'bg-[#202c33]/40 border-[#2f3b43]' : 'bg-white/40 border-[#e9edef]'}`
+                    } flex items-center justify-between gap-3`}
                   >
                     <div>
-                      <h4 className="font-bold text-xs mb-0.5">Deseja contratar ou fazer upgrade de plano?</h4>
+                      <h4
+                        className={`font-bold text-xs mb-0.5 ${
+                          subscriptionStatus.isExpired || (subscriptionStatus.isTrial && subscriptionStatus.daysRemaining === 0)
+                            ? darkMode
+                              ? 'text-rose-400'
+                              : 'text-rose-600'
+                            : ''
+                        }`}
+                      >
+                        {subscriptionStatus.isExpired || (subscriptionStatus.isTrial && subscriptionStatus.daysRemaining === 0)
+                          ? 'Assine um plano para voltar a usar'
+                          : 'Deseja contratar ou fazer upgrade de plano?'}
+                      </h4>
                       <p className="text-[11px] text-[#8696a0]">
-                        A contratação direta estará disponível em breve. Entre em contato com o suporte comercial para ajustar os limites da sua empresa.
+                        {subscriptionStatus.isExpired || (subscriptionStatus.isTrial && subscriptionStatus.daysRemaining === 0)
+                          ? 'Seu período de teste gratuito acabou. Para reativar os atendimentos e aproveitar uma conta premium, entre em contato com nossa equipe comercial.'
+                          : 'A contratação direta estará disponível em breve. Entre em contato com o suporte comercial para ajustar os limites da sua empresa.'}
                       </p>
                     </div>
                     <span className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#374248] text-[#8696a0] shrink-0">

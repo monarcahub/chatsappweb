@@ -10,6 +10,7 @@ import {
   Bot,
   Clock,
   CreditCard,
+  AlertCircle,
 } from 'lucide-react';
 import { Account, AuthUser, AccountSubscriptionStatus } from '../types';
 import { formatSaoPauloFull } from '../utils/dateFormat';
@@ -45,6 +46,9 @@ export const OnboardingScreen: React.FC<OnboardingScreenProps> = ({
 
   const handleStartConversations = onGoToConversations || onSkipToDashboard || onOpenNewChat;
   const showTrialBanner = Boolean(subscriptionStatus && subscriptionStatus.isTrial && !subscriptionStatus.isLegacy);
+  const isTrialExpired = Boolean(
+    showTrialBanner && (subscriptionStatus?.isExpired || subscriptionStatus?.daysRemaining === 0)
+  );
 
   return (
     <div
@@ -100,27 +104,61 @@ export const OnboardingScreen: React.FC<OnboardingScreenProps> = ({
           <div
             id="onboarding-trial-banner"
             className={`rounded-2xl p-5 border shadow-sm transition-all ${
-              darkMode
+              isTrialExpired
+                ? darkMode
+                  ? 'bg-gradient-to-r from-rose-950/35 to-[#202c33] border-rose-500/40'
+                  : 'bg-gradient-to-r from-rose-50 to-white border-rose-200'
+                : darkMode
                 ? 'bg-gradient-to-r from-[#1a2930] to-[#202c33] border-[#00a884]/35'
                 : 'bg-gradient-to-r from-emerald-50 to-white border-emerald-200'
             }`}
           >
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-3">
               <div className="flex items-center gap-2.5">
-                <div className="w-9 h-9 rounded-xl bg-[#00a884]/15 text-[#00a884] flex items-center justify-center shrink-0">
-                  <Sparkles className="w-4 h-4" />
+                <div
+                  className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
+                    isTrialExpired
+                      ? darkMode
+                        ? 'bg-rose-500/15 text-rose-400'
+                        : 'bg-rose-100 text-rose-600'
+                      : 'bg-[#00a884]/15 text-[#00a884]'
+                  }`}
+                >
+                  {isTrialExpired ? <AlertCircle className="w-4 h-4" /> : <Sparkles className="w-4 h-4" />}
                 </div>
                 <div>
                   <div className="flex items-center gap-2 flex-wrap">
                     <h2 className="text-sm font-bold">{subscriptionStatus.planName}</h2>
-                    <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-[#00a884]/20 text-[#00a884] border border-[#00a884]/30">
-                      {subscriptionStatus.daysRemaining !== null
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                        isTrialExpired
+                          ? darkMode
+                            ? 'bg-rose-500/20 text-rose-400 border-rose-500/30'
+                            : 'bg-rose-100 text-rose-600 border-rose-300'
+                          : 'bg-[#00a884]/20 text-[#00a884] border-[#00a884]/30'
+                      }`}
+                    >
+                      {isTrialExpired
+                        ? 'Sua avaliação acabou'
+                        : subscriptionStatus.daysRemaining !== null
                         ? `${subscriptionStatus.daysRemaining} ${subscriptionStatus.daysRemaining === 1 ? 'dia restante' : 'dias restantes'}`
                         : '7 dias gratuitos'}
                     </span>
                   </div>
-                  <p className={`text-xs mt-0.5 ${darkMode ? 'text-[#8696a0]' : 'text-[#667781]'}`}>
-                    {subscriptionStatus.trialEndsAt
+                  <p
+                    className={`text-xs mt-0.5 ${
+                      isTrialExpired
+                        ? darkMode
+                          ? 'text-rose-300'
+                          : 'text-rose-700'
+                        : darkMode
+                        ? 'text-[#8696a0]'
+                        : 'text-[#667781]'
+                    }`}
+                  >
+                    {isTrialExpired
+                      ? 'Seu prazo de teste grátis expirou. Para voltar a usar a plataforma, é necessário assinar um plano.'
+                      : subscriptionStatus.trialEndsAt
                       ? `Avaliação válida até ${formatSaoPauloFull(subscriptionStatus.trialEndsAt)}`
                       : 'Avaliação iniciada na criação da sua empresa'}
                   </p>
@@ -132,13 +170,15 @@ export const OnboardingScreen: React.FC<OnboardingScreenProps> = ({
                   type="button"
                   onClick={onOpenSubscription}
                   className={`px-3 py-1.5 rounded-xl text-xs font-semibold border flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors ${
-                    darkMode
+                    isTrialExpired
+                      ? 'border-rose-500/50 bg-rose-600 hover:bg-rose-700 text-white'
+                      : darkMode
                       ? 'border-[#00a884]/40 bg-[#111b21]/70 hover:bg-[#111b21] text-[#00a884]'
                       : 'border-[#00a884]/40 bg-white hover:bg-emerald-50 text-[#00a884]'
                   }`}
                 >
                   <CreditCard className="w-3.5 h-3.5" />
-                  <span>Minha Assinatura</span>
+                  <span>{isTrialExpired ? 'Assinar Plano' : 'Minha Assinatura'}</span>
                 </button>
               )}
             </div>
@@ -150,11 +190,17 @@ export const OnboardingScreen: React.FC<OnboardingScreenProps> = ({
                 }`}
               >
                 <span className="text-[11px] text-[#8696a0] flex items-center gap-1">
-                  <Clock className="w-3 h-3 text-[#00a884]" />
+                  <Clock className={`w-3 h-3 ${isTrialExpired ? 'text-rose-400' : 'text-[#00a884]'}`} />
                   Período Gratuito
                 </span>
-                <p className="font-bold mt-0.5">
-                  {subscriptionStatus.daysRemaining !== null
+                <p
+                  className={`font-bold mt-0.5 ${
+                    isTrialExpired ? (darkMode ? 'text-rose-400' : 'text-rose-600') : ''
+                  }`}
+                >
+                  {isTrialExpired
+                    ? 'Sua avaliação acabou'
+                    : subscriptionStatus.daysRemaining !== null
                     ? `${subscriptionStatus.daysRemaining} de 7 dias`
                     : '7 dias corridos'}
                 </p>
@@ -191,7 +237,9 @@ export const OnboardingScreen: React.FC<OnboardingScreenProps> = ({
             </div>
 
             <p className={`text-[11px] mt-3 leading-relaxed ${darkMode ? 'text-[#8696a0]' : 'text-[#54656f]'}`}>
-              Se a franquia de 500 respostas terminar nesse teste, o atendimento humano continua disponível. Escolha agora um plano para seguir operando com todo o histórico preservado e sem limite de respostas.
+              {isTrialExpired
+                ? 'Seu período de avaliação gratuita acabou. Para voltar a usar os canais e atendimentos normalmente, é necessário assinar um plano em Minha Assinatura. Seu histórico e configurações permanecem preservados.'
+                : 'Se a franquia de 500 respostas terminar nesse teste, o atendimento humano continua disponível. Escolha agora um plano para seguir operando com todo o histórico preservado e sem limite de respostas.'}
             </p>
           </div>
         )}

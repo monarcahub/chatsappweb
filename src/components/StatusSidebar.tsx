@@ -8,17 +8,19 @@ import {
   X,
   Send,
   CheckCircle2,
-  Smile,
-  Palette,
-  Eye,
+  Sparkles,
+  AlertCircle,
   Clock
 } from 'lucide-react';
 import { UserAvatar } from './UserAvatar';
 import { useAuth } from '../context/AuthContext';
+import { AccountSubscriptionStatus } from '../types';
 
 interface StatusSidebarProps {
   darkMode: boolean;
   onBackToChats: () => void;
+  subscriptionStatus?: AccountSubscriptionStatus | null;
+  onOpenSubscription?: () => void;
 }
 
 interface StatusItem {
@@ -33,39 +35,14 @@ interface StatusItem {
   isMyStatus?: boolean;
 }
 
-const INITIAL_STATUSES: StatusItem[] = [
-  {
-    id: 'status_mariana',
-    authorName: 'Mariana Souza',
-    authorAvatar: 'https://images.unsplash.com/photo-1494790108377-be9c29b29330?w=150&auto=format&fit=crop&q=80',
-    timestamp: 'Hoje às 10:45',
-    type: 'media',
-    content: 'https://images.unsplash.com/photo-1517245386807-bb43f82c33c4?w=800&auto=format&fit=crop&q=80',
-    caption: 'Reunião de alinhamento com a equipe MonarcaHub! 🚀',
-  },
-  {
-    id: 'status_carlos',
-    authorName: 'Carlos Henrique',
-    authorAvatar: 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=150&auto=format&fit=crop&q=80',
-    timestamp: 'Hoje às 09:12',
-    type: 'text',
-    content: 'Novas automações rodando a 100%! Atendimento ao cliente voando. ⚡',
-    bgColor: '#005c4b',
-  },
-  {
-    id: 'status_juliana',
-    authorName: 'Dra. Juliana Mendes',
-    authorAvatar: 'https://images.unsplash.com/photo-1573496359142-b8d87734a5a2?w=150&auto=format&fit=crop&q=80',
-    timestamp: 'Ontem às 21:30',
-    type: 'media',
-    content: 'https://images.unsplash.com/photo-1486406146926-c627a92ad1ab?w=800&auto=format&fit=crop&q=80',
-    caption: 'Plantão finalizado com sucesso. Amanhã seguimos com os agendamentos.',
-  },
-];
-
 const BG_COLORS = ['#005c4b', '#1f2c34', '#7c2d12', '#4c1d95', '#065f46', '#831843', '#1e3a8a'];
 
-export const StatusSidebar: React.FC<StatusSidebarProps> = ({ darkMode, onBackToChats }) => {
+export const StatusSidebar: React.FC<StatusSidebarProps> = ({
+  darkMode,
+  onBackToChats,
+  subscriptionStatus,
+  onOpenSubscription,
+}) => {
   const { user } = useAuth();
   const [isMenuOpen, setIsMenuOpen] = useState(false);
   const [composerMode, setComposerMode] = useState<'none' | 'media' | 'text'>('none');
@@ -277,52 +254,103 @@ export const StatusSidebar: React.FC<StatusSidebarProps> = ({ darkMode, onBackTo
             Recentes
           </h2>
 
-          <div className="mt-1 space-y-1">
-            {INITIAL_STATUSES.map((status) => (
+          {myStatuses.length > 0 ? (
+            <div className="mt-1 space-y-1">
+              {myStatuses.map((status) => (
+                <div
+                  key={status.id}
+                  onClick={() => setActiveViewingStatus(status)}
+                  className={`flex items-center gap-3.5 p-2 rounded-xl cursor-pointer transition-colors ${
+                    darkMode ? 'hover:bg-[#202c33]' : 'hover:bg-gray-100'
+                  }`}
+                >
+                  <div className="p-0.5 rounded-full border-2 border-[#00a884] shrink-0">
+                    <UserAvatar
+                      name={status.authorName}
+                      avatarUrl={status.authorAvatar}
+                      size="md"
+                    />
+                  </div>
+
+                  <div className="flex-1 min-w-0">
+                    <div className={`font-semibold text-sm ${darkMode ? 'text-[#e9edef]' : 'text-[#111b21]'}`}>
+                      {status.authorName}
+                    </div>
+                    <div className="text-xs text-[#8696a0] flex items-center gap-1">
+                      <Clock className="w-3 h-3" />
+                      <span>{status.timestamp}</span>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <p className="text-xs text-[#8696a0] px-2 py-3">
+              Nenhuma atualização de status disponível no momento.
+            </p>
+          )}
+        </div>
+
+        {/* Aviso para usuários gratuitos assinarem conta premium */}
+        {subscriptionStatus &&
+          !subscriptionStatus.isLegacy &&
+          (subscriptionStatus.isTrial || !subscriptionStatus.hasSubscription) && (() => {
+            const isTrialExpired =
+              subscriptionStatus.isExpired || subscriptionStatus.daysRemaining === 0;
+            return (
               <div
-                key={status.id}
-                onClick={() => setActiveViewingStatus(status)}
-                className={`flex items-center gap-3.5 p-2 rounded-xl cursor-pointer transition-colors ${
-                  darkMode ? 'hover:bg-[#202c33]' : 'hover:bg-gray-100'
+                id="status-premium-upgrade-notice"
+                className={`p-3.5 rounded-xl border text-xs space-y-2 ${
+                  isTrialExpired
+                    ? darkMode
+                      ? 'bg-rose-950/35 border-rose-500/40 text-rose-100'
+                      : 'bg-rose-50 border-rose-200 text-rose-900'
+                    : darkMode
+                    ? 'bg-[#182229] border-amber-500/30 text-[#aebac1]'
+                    : 'bg-amber-50/70 border-amber-200 text-amber-950'
                 }`}
               >
-                {/* Circular Status Ring (Green for unseen) */}
-                <div className="p-0.5 rounded-full border-2 border-[#00a884] shrink-0">
-                  <img
-                    src={status.authorAvatar}
-                    alt={status.authorName}
-                    className="w-11 h-11 rounded-full object-cover"
-                  />
+                <div
+                  className={`font-semibold flex items-center gap-1.5 ${
+                    isTrialExpired
+                      ? darkMode
+                        ? 'text-rose-400'
+                        : 'text-rose-600'
+                      : 'text-amber-500'
+                  }`}
+                >
+                  {isTrialExpired ? (
+                    <AlertCircle className="w-4 h-4 shrink-0" />
+                  ) : (
+                    <Sparkles className="w-4 h-4 shrink-0" />
+                  )}
+                  <span>
+                    {isTrialExpired
+                      ? 'Sua avaliação acabou'
+                      : 'Conta Gratuita • Assine o Premium'}
+                  </span>
                 </div>
-
-                <div className="flex-1 min-w-0">
-                  <div className={`font-semibold text-sm ${darkMode ? 'text-[#e9edef]' : 'text-[#111b21]'}`}>
-                    {status.authorName}
-                  </div>
-                  <div className="text-xs text-[#8696a0] flex items-center gap-1">
-                    <Clock className="w-3 h-3" />
-                    <span>{status.timestamp}</span>
-                  </div>
-                </div>
+                <p className="text-[11px] leading-relaxed">
+                  {isTrialExpired
+                    ? 'Seu prazo de teste grátis expirou. Para voltar a usar a plataforma e ter acesso a mais benefícios com uma conta premium, assine um plano.'
+                    : 'Você está em uma conta gratuita. Assine um plano para ter acesso a mais benefícios, recursos avançados e maior capacidade com uma conta premium.'}
+                </p>
+                {onOpenSubscription && (
+                  <button
+                    type="button"
+                    onClick={onOpenSubscription}
+                    className={`w-full py-2 px-3 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                      isTrialExpired
+                        ? 'bg-rose-600 hover:bg-rose-700 text-white'
+                        : 'bg-[#00a884] hover:bg-[#02906f] text-white'
+                    }`}
+                  >
+                    {isTrialExpired ? 'Assinar conta premium' : 'Conhecer planos premium'}
+                  </button>
+                )}
               </div>
-            ))}
-          </div>
-        </div>
-
-        {/* Info card for Status Publishing */}
-        <div
-          className={`p-3.5 rounded-xl border text-xs space-y-1.5 ${
-            darkMode ? 'bg-[#182229] border-[#222e35] text-[#8696a0]' : 'bg-emerald-50 border-emerald-200 text-emerald-900'
-          }`}
-        >
-          <div className="font-semibold text-[#00a884] flex items-center gap-1.5">
-            <Send className="w-3.5 h-3.5" />
-            <span>Sincronização de Status</span>
-          </div>
-          <p className="text-[11px] leading-relaxed">
-            Ao postar novos status aqui, os dados são sincronizados automaticamente com o seu canal conectado do WhatsApp.
-          </p>
-        </div>
+            );
+          })()}
       </div>
 
       {/* Composer Modal: Text Status */}
@@ -462,8 +490,7 @@ export const StatusSidebar: React.FC<StatusSidebarProps> = ({ darkMode, onBackTo
               </div>
             </div>
 
-            <div className="p-4 border-t border-[#2f3b43] bg-[#182229] flex items-center justify-between">
-              <span className="text-[11px] text-gray-400">Sincronização Instantânea</span>
+            <div className="p-4 border-t border-[#2f3b43] bg-[#182229] flex items-center justify-end">
               <button
                 onClick={handlePostMediaStatus}
                 className="px-5 py-2.5 rounded-xl bg-[#00a884] hover:bg-[#02906f] text-white font-bold text-xs flex items-center gap-2 transition-all shadow-md cursor-pointer"
@@ -488,10 +515,11 @@ export const StatusSidebar: React.FC<StatusSidebarProps> = ({ darkMode, onBackTo
             {/* Author info & close button */}
             <div className="flex items-center justify-between z-10">
               <div className="flex items-center gap-3">
-                <img
-                  src={activeViewingStatus.authorAvatar}
-                  alt={activeViewingStatus.authorName}
-                  className="w-10 h-10 rounded-full object-cover ring-2 ring-white/60"
+                <UserAvatar
+                  name={activeViewingStatus.authorName}
+                  avatarUrl={activeViewingStatus.authorAvatar}
+                  size="md"
+                  className="ring-2 ring-white/60"
                 />
                 <div>
                   <div className="font-bold text-sm text-white">{activeViewingStatus.authorName}</div>

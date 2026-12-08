@@ -1421,34 +1421,52 @@ export const ChannelsSidebar: React.FC<ChannelsSidebarProps> = ({
         </div>
 
         {/* Contexto informativo de canal durante o Trial (sem bloqueios nesta etapa) */}
-        {subscriptionStatus && subscriptionStatus.isTrial && !subscriptionStatus.isLegacy && (
-          <div
-            className={`p-3 rounded-xl border text-[11px] leading-relaxed flex items-center justify-between gap-2 ${
-              darkMode
-                ? 'bg-[#182229] border-[#00a884]/30 text-[#aebac1]'
-                : 'bg-emerald-50/50 border-emerald-200 text-[#3b4a54]'
-            }`}
-          >
-            <div>
-              <span className="font-semibold text-[#00a884] block">
-                {subscriptionStatus.planName} • {subscriptionStatus.activeChannelsCount} de{' '}
-                {subscriptionStatus.maxActiveChannels ?? 1} canal ativo
-              </span>
-              <span>
-                Durante a avaliação gratuita é permitido 1 canal ativo por vez, com substituição permitida.
-              </span>
+        {subscriptionStatus && subscriptionStatus.isTrial && !subscriptionStatus.isLegacy && (() => {
+          const isTrialExpired = subscriptionStatus.isExpired || subscriptionStatus.daysRemaining === 0;
+          return (
+            <div
+              className={`p-3 rounded-xl border text-[11px] leading-relaxed flex items-center justify-between gap-2 ${
+                isTrialExpired
+                  ? darkMode
+                    ? 'bg-rose-950/35 border-rose-500/40 text-rose-100'
+                    : 'bg-rose-50 border-rose-200 text-rose-900'
+                  : darkMode
+                  ? 'bg-[#182229] border-[#00a884]/30 text-[#aebac1]'
+                  : 'bg-emerald-50/50 border-emerald-200 text-[#3b4a54]'
+              }`}
+            >
+              <div>
+                <span
+                  className={`font-semibold block ${
+                    isTrialExpired ? (darkMode ? 'text-rose-400' : 'text-rose-600') : 'text-[#00a884]'
+                  }`}
+                >
+                  {isTrialExpired
+                    ? 'Sua avaliação acabou'
+                    : `${subscriptionStatus.planName} • ${subscriptionStatus.activeChannelsCount} de ${subscriptionStatus.maxActiveChannels ?? 1} canal ativo`}
+                </span>
+                <span>
+                  {isTrialExpired
+                    ? 'Seu prazo de teste grátis expirou. Para voltar a usar os canais e atendimentos, é necessário assinar um plano.'
+                    : 'Durante a avaliação gratuita é permitido 1 canal ativo por vez, com substituição permitida.'}
+                </span>
+              </div>
+              {onOpenSubscription && (
+                <button
+                  type="button"
+                  onClick={onOpenSubscription}
+                  className={`px-2.5 py-1 rounded-lg font-semibold shrink-0 cursor-pointer ${
+                    isTrialExpired
+                      ? 'bg-rose-600 hover:bg-rose-700 text-white'
+                      : 'bg-[#00a884]/15 hover:bg-[#00a884]/25 text-[#00a884]'
+                  }`}
+                >
+                  {isTrialExpired ? 'Assinar' : 'Ver plano'}
+                </button>
+              )}
             </div>
-            {onOpenSubscription && (
-              <button
-                type="button"
-                onClick={onOpenSubscription}
-                className="px-2.5 py-1 rounded-lg bg-[#00a884]/15 hover:bg-[#00a884]/25 text-[#00a884] font-semibold shrink-0 cursor-pointer"
-              >
-                Ver plano
-              </button>
-            )}
-          </div>
-        )}
+          );
+        })()}
 
         {/* Empty State */}
         {channels.length === 0 && !isLoading && (
