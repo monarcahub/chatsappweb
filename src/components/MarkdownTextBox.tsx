@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Eye, Edit3, Maximize2, Sparkles, Code2 } from 'lucide-react';
 import { MarkdownRenderer } from './MarkdownRenderer';
 
@@ -12,6 +12,12 @@ interface MarkdownTextBoxProps {
   darkMode: boolean;
   onExpand?: (title: string, value: string, onSave: (newVal: string) => void) => void;
   helperText?: string;
+  textareaRef?: (el: HTMLTextAreaElement | null) => void;
+  containerRef?: (el: HTMLDivElement | null) => void;
+  forceMode?: { mode: 'edit' | 'preview'; seq: number } | null;
+  searchMatchCount?: number;
+  isSearchHighlighted?: boolean;
+  onJumpNextMatch?: () => void;
 }
 
 export const MarkdownTextBox: React.FC<MarkdownTextBoxProps> = ({
@@ -24,8 +30,22 @@ export const MarkdownTextBox: React.FC<MarkdownTextBoxProps> = ({
   darkMode,
   onExpand,
   helperText,
+  textareaRef,
+  containerRef,
+  forceMode,
+  searchMatchCount = 0,
+  isSearchHighlighted = false,
+  onJumpNextMatch,
 }) => {
   const [mode, setMode] = useState<'edit' | 'preview'>('edit');
+  const lastForceSeqRef = useRef<number>(0);
+
+  useEffect(() => {
+    if (forceMode && forceMode.seq !== lastForceSeqRef.current) {
+      lastForceSeqRef.current = forceMode.seq;
+      setMode(forceMode.mode);
+    }
+  }, [forceMode]);
 
   const handleExpandClick = (e: React.MouseEvent) => {
     e.preventDefault();
@@ -35,12 +55,30 @@ export const MarkdownTextBox: React.FC<MarkdownTextBoxProps> = ({
   };
 
   return (
-    <div className="w-full flex flex-col">
+    <div
+      ref={containerRef}
+      className={`w-full flex flex-col rounded-xl transition-all ${
+        isSearchHighlighted ? 'ring-2 ring-[#00a884] ring-offset-2 ring-offset-transparent p-1.5 -m-1.5' : ''
+      }`}
+    >
       {/* Header com Label e Ícones de Ação de Markdown */}
       <div className="flex items-center justify-between gap-2 mb-1.5">
-        <label className="text-xs font-semibold text-gray-400 flex items-center gap-1.5 truncate">
+        <label className="text-xs font-semibold text-gray-400 flex items-center gap-1.5 min-w-0">
           {icon}
           <span className="truncate">{label}</span>
+          {searchMatchCount > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setMode('edit');
+                onJumpNextMatch?.();
+              }}
+              className="ml-1 px-1.5 py-0.5 rounded-md text-[10px] font-bold bg-[#00a884]/20 text-[#00a884] border border-[#00a884]/40 hover:bg-[#00a884]/30 transition-colors shrink-0 cursor-pointer"
+              title="Localizar próxima ocorrência neste campo"
+            >
+              {searchMatchCount}x
+            </button>
+          )}
         </label>
 
         {/* Barra de Ações com Ícones: Prévia e Ampliar */}
@@ -104,12 +142,17 @@ export const MarkdownTextBox: React.FC<MarkdownTextBoxProps> = ({
         {mode === 'edit' ? (
           <div className="relative">
             <textarea
+              ref={textareaRef}
               rows={rows}
               value={value}
               onChange={(e) => onChange(e.target.value)}
               placeholder={placeholder}
               className={`w-full px-3 py-2.5 rounded-xl text-xs border outline-none resize-none transition-colors leading-relaxed ${
-                darkMode
+                searchMatchCount > 0
+                  ? darkMode
+                    ? 'bg-[#111b21] border-[#00a884]/70 text-[#e9edef] focus:border-[#00a884]'
+                    : 'bg-emerald-50/30 border-[#00a884]/70 text-[#111b21] focus:border-[#00a884]'
+                  : darkMode
                   ? 'bg-[#111b21] border-[#222e35] text-[#e9edef] focus:border-[#00a884]'
                   : 'bg-gray-50 border-gray-200 text-[#111b21] focus:border-[#00a884]'
               }`}

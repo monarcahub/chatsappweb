@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   X,
   Eye,
@@ -11,8 +11,12 @@ import {
   Sparkles,
   Maximize2,
   Minimize2,
+  Search,
+  ChevronUp,
+  ChevronDown,
 } from 'lucide-react';
 import { MarkdownRenderer } from './MarkdownRenderer';
+import { findTextOccurrences, selectMatchInInput } from '../utils/textSearch';
 
 interface MarkdownViewerModalProps {
   isOpen: boolean;
@@ -23,6 +27,7 @@ interface MarkdownViewerModalProps {
   onSave?: (newContent: string) => void;
   darkMode: boolean;
   readOnly?: boolean;
+  initialSearchQuery?: string;
 }
 
 export const MarkdownViewerModal: React.FC<MarkdownViewerModalProps> = ({
@@ -34,18 +39,54 @@ export const MarkdownViewerModal: React.FC<MarkdownViewerModalProps> = ({
   onSave,
   darkMode,
   readOnly = false,
+  initialSearchQuery = '',
 }) => {
   const [content, setContent] = useState(initialContent);
   const [viewMode, setViewMode] = useState<'preview' | 'split' | 'edit'>('preview');
   const [copied, setCopied] = useState(false);
   const [isFullScreen, setIsFullScreen] = useState(false);
+  const [findQuery, setFindQuery] = useState('');
+  const [activeMatchIndex, setActiveMatchIndex] = useState(0);
+
+  const editorTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const occurrences = useMemo(
+    () => findTextOccurrences(content, findQuery),
+    [content, findQuery]
+  );
 
   useEffect(() => {
     if (isOpen) {
       setContent(initialContent);
-      setViewMode('preview');
+      const trimmed = initialSearchQuery.trim();
+      setFindQuery(trimmed);
+      setActiveMatchIndex(0);
+      setViewMode(trimmed && !readOnly ? 'split' : 'preview');
     }
-  }, [isOpen, initialContent]);
+  }, [isOpen, initialContent, initialSearchQuery, readOnly]);
+
+  useEffect(() => {
+    if (activeMatchIndex >= occurrences.length && occurrences.length > 0) {
+      setActiveMatchIndex(0);
+    }
+  }, [occurrences.length, activeMatchIndex]);
+
+  const jumpToOccurrence = (idx: number) => {
+    if (occurrences.length === 0) return;
+    const safeIdx = ((idx % occurrences.length) + occurrences.length) % occurrences.length;
+    setActiveMatchIndex(safeIdx);
+    const match = occurrences[safeIdx];
+
+    if (viewMode === 'preview' && !readOnly) {
+      setViewMode('split');
+    }
+
+    setTimeout(() => {
+      if (editorTextareaRef.current) {
+        selectMatchInInput(editorTextareaRef.current, match.start, match.end);
+      }
+    }, 50);
+  };
 
   if (!isOpen) return null;
 
@@ -197,6 +238,96 @@ export const MarkdownViewerModal: React.FC<MarkdownViewerModalProps> = ({
           </div>
         </div>
 
+        {/* Barra de Pesquisa Rápida no Texto */}
+        {!readOnly && (
+          <div
+            className={`px-5 py-2 border-b flex items-center gap-2 shrink-0 ${
+              darkMode ? 'bg-[#111b21] border-[#222e35]' : 'bg-gray-100/70 border-gray-200'
+            }`}
+          >
+            <div
+              className={`flex-1 flex items-center gap-2 px-3 py-1.5 rounded-lg border ${
+                darkMode ? 'bg-[#182229] border-[#2a3942]' : 'bg-white border-gray-300'
+              }`}
+            >
+              <Search className="w-3.5 h-3.5 text-[#00a884] shrink-0" />
+              <input
+                type="text"
+                value={findQuery}
+                onChange={(e) => {
+                  setFindQuery(e.target.value);
+                  setActiveMatchIndex(0);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && occurrences.length > 0) {
+                    e.preventDefault();
+                    jumpToOccurrence(e.shiftKey ? activeMatchIndex - 1 : activeMatchIndex + 1);
+                  }
+                }}
+                placeholder="Localizar palavra ou trecho neste texto (pressione Enter para ir à ocorrência)..."
+                className="w-full bg-transparent border-none text-xs focus:outline-none placeholder:text-gray-500"
+              />
+              {findQuery && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFindQuery('');
+                    setActiveMatchIndex(0);
+                  }}
+                  className="text-gray-400 hover:text-white cursor-pointer"
+                  title="Limpar busca"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+
+            {findQuery.trim() && (
+              <div className="flex items-center gap-1.5 shrink-0 text-[11px]">
+                <span
+                  className={`px-2 py-1 rounded-md font-semibold ${
+                    occurrences.length > 0
+                      ? 'bg-[#00a884]/15 text-[#00a884]'
+                      : 'bg-gray-500/15 text-gray-400'
+                  }`}
+                >
+                  {occurrences.length > 0
+                    ? `${Math.min(activeMatchIndex + 1, occurrences.length)} de ${occurrences.length}`
+                    : '0 encontradas'}
+                </span>
+
+                <button
+                  type="button"
+                  disabled={occurrences.length === 0}
+                  onClick={() => jumpToOccurrence(activeMatchIndex - 1)}
+                  className={`p-1 rounded-md border transition-colors cursor-pointer disabled:opacity-40 ${
+                    darkMode
+                      ? 'border-[#2f3b43] hover:bg-[#202c33] text-gray-300'
+                      : 'border-gray-300 hover:bg-gray-200 text-gray-700'
+                  }`}
+                  title="Ocorrência anterior"
+                >
+                  <ChevronUp className="w-3.5 h-3.5" />
+                </button>
+
+                <button
+                  type="button"
+                  disabled={occurrences.length === 0}
+                  onClick={() => jumpToOccurrence(activeMatchIndex + 1)}
+                  className={`p-1 rounded-md border transition-colors cursor-pointer disabled:opacity-40 ${
+                    darkMode
+                      ? 'border-[#2f3b43] hover:bg-[#202c33] text-gray-300'
+                      : 'border-gray-300 hover:bg-gray-200 text-gray-700'
+                  }`}
+                  title="Próxima ocorrência (e editar)"
+                >
+                  <ChevronDown className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Content Body */}
         <div className="flex-1 flex overflow-hidden min-h-0">
           {/* Split Mode: Left Editor / Right Preview */}
@@ -214,6 +345,7 @@ export const MarkdownViewerModal: React.FC<MarkdownViewerModalProps> = ({
                   </span>
                 </div>
                 <textarea
+                  ref={editorTextareaRef}
                   value={content}
                   onChange={(e) => setContent(e.target.value)}
                   placeholder="Digite seu texto em Markdown..."
@@ -266,6 +398,7 @@ export const MarkdownViewerModal: React.FC<MarkdownViewerModalProps> = ({
           {viewMode === 'edit' && (
             <div className="flex-1 flex flex-col min-h-0 p-5">
               <textarea
+                ref={editorTextareaRef}
                 value={content}
                 onChange={(e) => setContent(e.target.value)}
                 placeholder="Digite seu texto em Markdown..."

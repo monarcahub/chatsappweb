@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   Brain,
   Plus,
@@ -44,12 +44,20 @@ import {
   Check,
   ExternalLink,
   AlertCircle,
+  ChevronUp,
+  ChevronDown,
 } from 'lucide-react';
 import { Account } from '../types';
 import { supabase, ensureSupabaseConfig } from '../lib/supabase';
 import { MarkdownTextBox } from './MarkdownTextBox';
 import { MarkdownViewerModal } from './MarkdownViewerModal';
 import { MarkdownRenderer } from './MarkdownRenderer';
+import {
+  findTextOccurrences,
+  buildMatchSnippet,
+  selectMatchInInput,
+  TextMatchRange,
+} from '../utils/textSearch';
 
 export interface BranchItem {
   unidade_id: string;
@@ -236,8 +244,19 @@ export const AIBrainModal: React.FC<AIBrainModalProps> = ({
   const [knowledgeList, setKnowledgeList] = useState<KnowledgeItem[]>(INITIAL_KNOWLEDGE);
   const [activeCategory, setActiveCategory] = useState<'all' | 'regras' | 'produtos' | 'faq' | 'proibicoes'>('all');
   const [searchTerm, setSearchTerm] = useState('');
+  const [filterOnlyMatches, setFilterOnlyMatches] = useState(false);
+  const [activeGlobalOccIndex, setActiveGlobalOccIndex] = useState(0);
+  const [highlightedFieldKey, setHighlightedFieldKey] = useState<string | null>(null);
+  const [markdownForceMode, setMarkdownForceMode] = useState<
+    Record<string, { mode: 'edit' | 'preview'; seq: number }>
+  >({});
   const [showAddForm, setShowAddForm] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const fieldRefs = useRef<Record<string, HTMLInputElement | HTMLTextAreaElement | HTMLElement | null>>({});
+  const fieldOccurrenceCycleRef = useRef<Record<string, number>>({});
+  const highlightTimeoutRef = useRef<number | null>(null);
 
   // Cadastro de Múltiplas Unidades / Filiais (coluna branches em cerebro_ia)
   const [branchesList, setBranchesList] = useState<BranchItem[]>([]);
@@ -560,6 +579,302 @@ export const AIBrainModal: React.FC<AIBrainModalProps> = ({
     };
   }, [isOpen, account?.id, account?.name]);
 
+  // Limpa pesquisa ao fechar ou trocar empresa
+  useEffect(() => {
+    if (!isOpen) {
+      setSearchTerm('');
+      setFilterOnlyMatches(false);
+      setActiveGlobalOccIndex(0);
+      setHighlightedFieldKey(null);
+    }
+  }, [isOpen, account?.id]);
+
+  // Atalho Ctrl+F / Cmd+F foca a pesquisa dentro do modal do cérebro
+  useEffect(() => {
+    if (!isOpen || markdownModal.isOpen || isBranchModalOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, markdownModal.isOpen, isBranchModalOpen]);
+
+  useEffect(() => {
+    setActiveGlobalOccIndex(0);
+    fieldOccurrenceCycleRef.current = {};
+  }, [searchTerm]);
+
+  interface BrainSearchResultItem {
+    id: string;
+    tab: 'identity' | 'knowledge' | 'behavior';
+    tabLabel: string;
+    fieldKey: string;
+    label: string;
+    text: string;
+    occurrences: TextMatchRange[];
+    isMarkdownField?: boolean;
+    branch?: BranchItem;
+    knowledgeItem?: KnowledgeItem;
+  }
+
+  const brainSearchResults = useMemo<BrainSearchResultItem[]>(() => {
+    const q = searchTerm.trim();
+    if (!q) return [];
+
+    const results: BrainSearchResultItem[] = [];
+
+    const pushIfMatched = (
+      item: Omit<BrainSearchResultItem, 'occurrences'>
+    ) => {
+      const occs = findTextOccurrences(item.text, q);
+      if (occs.length > 0) {
+        results.push({ ...item, occurrences: occs });
+      }
+    };
+
+    pushIfMatched({
+      id: 'res_business_name',
+      tab: 'identity',
+      tabLabel: 'Identidade',
+      fieldKey: 'business_name',
+      label: 'Nome da Empresa / Estabelecimento',
+      text: brainConfig.business_name || '',
+    });
+
+    pushIfMatched({
+      id: 'res_address',
+      tab: 'identity',
+      tabLabel: 'Identidade',
+      fieldKey: 'address',
+      label: 'Endereço Físico ou Região de Atendimento',
+      text: brainConfig.address || '',
+    });
+
+    pushIfMatched({
+      id: 'res_pix_key',
+      tab: 'identity',
+      tabLabel: 'Identidade',
+      fieldKey: 'pix_key',
+      label: 'Chave PIX Oficial',
+      text: brainConfig.pix_key || '',
+    });
+
+    pushIfMatched({
+      id: 'res_test_number',
+      tab: 'identity',
+      tabLabel: 'Identidade',
+      fieldKey: 'test_number',
+      label: 'Telefone de Testes / Sandbox',
+      text: brainConfig.test_number || '',
+    });
+
+    branchesList.forEach((branch) => {
+      const combined = [branch.name, branch.address, branch.phone].filter(Boolean).join(' • ');
+      pushIfMatched({
+        id: `res_branch_${branch.unidade_id}`,
+        tab: 'identity',
+        tabLabel: 'Unidades',
+        fieldKey: `branch_${branch.unidade_id}`,
+        label: `Unidade: ${branch.name}`,
+        text: combined,
+        branch,
+      });
+    });
+
+    pushIfMatched({
+      id: 'res_tone_of_voice',
+      tab: 'identity',
+      tabLabel: 'Identidade',
+      fieldKey: 'tone_of_voice',
+      label: 'Tom de Voz da IA & Diretrizes',
+      text: brainConfig.tone_of_voice || '',
+      isMarkdownField: true,
+    });
+
+    pushIfMatched({
+      id: 'res_opening_hours',
+      tab: 'identity',
+      tabLabel: 'Identidade',
+      fieldKey: 'opening_hours',
+      label: 'Horário de Atendimento & Funcionamento',
+      text: brainConfig.opening_hours || '',
+      isMarkdownField: true,
+    });
+
+    pushIfMatched({
+      id: 'res_pricing_info',
+      tab: 'identity',
+      tabLabel: 'Identidade',
+      fieldKey: 'pricing_info',
+      label: 'Tabela de Preços, Planos ou Serviços',
+      text: brainConfig.pricing_info || '',
+      isMarkdownField: true,
+    });
+
+    pushIfMatched({
+      id: 'res_faq_text',
+      tab: 'identity',
+      tabLabel: 'Identidade / FAQ',
+      fieldKey: 'faq_text',
+      label: 'FAQ & Dúvidas Rápidas',
+      text: brainConfig.faq_text || '',
+      isMarkdownField: true,
+    });
+
+    pushIfMatched({
+      id: 'res_observations',
+      tab: 'identity',
+      tabLabel: 'Identidade',
+      fieldKey: 'observations',
+      label: 'Observações & Diretrizes Especiais',
+      text: brainConfig.observations || '',
+      isMarkdownField: true,
+    });
+
+    knowledgeList.forEach((kItem) => {
+      const combined = `${kItem.title}\n${kItem.content}`;
+      pushIfMatched({
+        id: `res_knowledge_${kItem.id}`,
+        tab: 'knowledge',
+        tabLabel: 'Base de Conhecimento',
+        fieldKey: `knowledge_${kItem.id}`,
+        label: kItem.title,
+        text: combined,
+        knowledgeItem: kItem,
+      });
+    });
+
+    if (brainConfig.notify_human_handoff) {
+      pushIfMatched({
+        id: 'res_handoff_phone',
+        tab: 'behavior',
+        tabLabel: 'Comportamento',
+        fieldKey: 'human_handoff_phone',
+        label: 'Telefone de Notificação de Transbordo',
+        text: brainConfig.human_handoff_phone || '',
+      });
+      pushIfMatched({
+        id: 'res_handoff_message',
+        tab: 'behavior',
+        tabLabel: 'Comportamento',
+        fieldKey: 'human_handoff_message',
+        label: 'Modelo de Aviso de Transferência',
+        text: brainConfig.human_handoff_message || '',
+      });
+    }
+
+    return results;
+  }, [searchTerm, brainConfig, branchesList, knowledgeList]);
+
+  const matchCountByFieldKey = useMemo(() => {
+    const map: Record<string, number> = {};
+    brainSearchResults.forEach((r) => {
+      map[r.fieldKey] = r.occurrences.length;
+    });
+    return map;
+  }, [brainSearchResults]);
+
+  const flatOccurrences = useMemo(() => {
+    const flat: Array<{ result: BrainSearchResultItem; occIdx: number; range: TextMatchRange }> = [];
+    brainSearchResults.forEach((result) => {
+      result.occurrences.forEach((range, occIdx) => {
+        flat.push({ result, occIdx, range });
+      });
+    });
+    return flat;
+  }, [brainSearchResults]);
+
+  const triggerFieldHighlight = (fieldKey: string) => {
+    setHighlightedFieldKey(fieldKey);
+    if (highlightTimeoutRef.current) {
+      window.clearTimeout(highlightTimeoutRef.current);
+    }
+    highlightTimeoutRef.current = window.setTimeout(() => {
+      setHighlightedFieldKey((prev) => (prev === fieldKey ? null : prev));
+    }, 2600);
+  };
+
+  const jumpToSearchResult = (
+    result: BrainSearchResultItem,
+    occIdx?: number
+  ) => {
+    const totalInField = result.occurrences.length;
+    if (totalInField === 0) return;
+
+    const chosenOccIdx =
+      occIdx !== undefined
+        ? occIdx % totalInField
+        : (fieldOccurrenceCycleRef.current[result.fieldKey] || 0) % totalInField;
+
+    fieldOccurrenceCycleRef.current[result.fieldKey] = (chosenOccIdx + 1) % totalInField;
+    const range = result.occurrences[chosenOccIdx];
+
+    if (activeTab !== result.tab) {
+      setActiveTab(result.tab);
+    }
+
+    if (result.isMarkdownField) {
+      setMarkdownForceMode((prev) => ({
+        ...prev,
+        [result.fieldKey]: { mode: 'edit', seq: (prev[result.fieldKey]?.seq || 0) + 1 },
+      }));
+    }
+
+    if (result.knowledgeItem) {
+      setActiveCategory('all');
+    }
+
+    triggerFieldHighlight(result.fieldKey);
+
+    window.setTimeout(() => {
+      const targetEl = fieldRefs.current[result.fieldKey];
+      if (!targetEl) return;
+
+      if (targetEl instanceof HTMLInputElement || targetEl instanceof HTMLTextAreaElement) {
+        selectMatchInInput(targetEl, range.start, range.end);
+      } else {
+        targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    }, 70);
+  };
+
+  const jumpToGlobalOccurrence = (nextIndex: number) => {
+    if (flatOccurrences.length === 0) return;
+    const safeIdx = ((nextIndex % flatOccurrences.length) + flatOccurrences.length) % flatOccurrences.length;
+    setActiveGlobalOccIndex(safeIdx);
+    const entry = flatOccurrences[safeIdx];
+    jumpToSearchResult(entry.result, entry.occIdx);
+  };
+
+  const renderHighlightedSnippet = (text: string, query: string) => {
+    const occs = findTextOccurrences(text, query);
+    if (occs.length === 0) return text;
+    const parts: React.ReactNode[] = [];
+    let cursor = 0;
+    occs.forEach((occ, idx) => {
+      if (occ.start > cursor) {
+        parts.push(text.slice(cursor, occ.start));
+      }
+      parts.push(
+        <mark
+          key={`${occ.start}_${idx}`}
+          className="bg-[#00a884]/30 text-[#00a884] font-semibold px-0.5 rounded"
+        >
+          {text.slice(occ.start, occ.end)}
+        </mark>
+      );
+      cursor = occ.end;
+    });
+    if (cursor < text.length) {
+      parts.push(text.slice(cursor));
+    }
+    return parts;
+  };
+
   if (!isOpen) return null;
 
   const showToast = (msg: string) => {
@@ -788,8 +1103,10 @@ export const AIBrainModal: React.FC<AIBrainModalProps> = ({
   const filteredItems = knowledgeList.filter((item) => {
     if (activeCategory !== 'all' && item.category !== activeCategory) return false;
     if (searchTerm.trim()) {
-      const q = searchTerm.toLowerCase();
-      return item.title.toLowerCase().includes(q) || item.content.toLowerCase().includes(q);
+      return (
+        findTextOccurrences(item.title, searchTerm).length > 0 ||
+        findTextOccurrences(item.content, searchTerm).length > 0
+      );
     }
     return true;
   });
@@ -952,6 +1269,257 @@ export const AIBrainModal: React.FC<AIBrainModalProps> = ({
           </button>
         </div>
 
+        {/* Barra de Pesquisa Global do Cérebro da IA */}
+        <div
+          className={`px-5 py-2.5 border-b shrink-0 space-y-2 ${
+            darkMode ? 'bg-[#182229] border-[#222e35]' : 'bg-gray-50 border-gray-200'
+          }`}
+        >
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+            <div
+              className={`flex-1 flex items-center gap-2 px-3 py-2 rounded-xl border transition-colors ${
+                searchTerm.trim()
+                  ? 'border-[#00a884]/70 ' + (darkMode ? 'bg-[#111b21]' : 'bg-white')
+                  : darkMode
+                  ? 'bg-[#111b21] border-[#222e35]'
+                  : 'bg-white border-gray-300'
+              }`}
+            >
+              <Search className="w-4 h-4 text-[#00a884] shrink-0" />
+              <input
+                ref={searchInputRef}
+                id="input-brain-global-search"
+                type="text"
+                value={searchTerm}
+                onChange={(e) => setSearchTerm(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && flatOccurrences.length > 0) {
+                    e.preventDefault();
+                    jumpToGlobalOccurrence(
+                      e.shiftKey ? activeGlobalOccIndex - 1 : activeGlobalOccIndex + 1
+                    );
+                  } else if (e.key === 'Escape' && searchTerm) {
+                    e.stopPropagation();
+                    setSearchTerm('');
+                    setFilterOnlyMatches(false);
+                  }
+                }}
+                placeholder="Pesquisar no texto do cérebro (preços, horários, FAQ, regras, unidades...)..."
+                className="w-full bg-transparent border-none text-xs focus:outline-none placeholder:text-gray-500"
+              />
+              {searchTerm && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchTerm('');
+                    setFilterOnlyMatches(false);
+                  }}
+                  className="p-0.5 rounded text-gray-400 hover:text-white cursor-pointer"
+                  title="Limpar pesquisa"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+
+            {searchTerm.trim() && (
+              <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+                <span
+                  className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold ${
+                    flatOccurrences.length > 0
+                      ? 'bg-[#00a884]/15 text-[#00a884]'
+                      : darkMode
+                      ? 'bg-[#111b21] text-gray-400'
+                      : 'bg-gray-200 text-gray-600'
+                  }`}
+                >
+                  {flatOccurrences.length > 0
+                    ? `${Math.min(activeGlobalOccIndex + 1, flatOccurrences.length)}/${flatOccurrences.length} ${
+                        flatOccurrences.length === 1 ? 'ocorrência' : 'ocorrências'
+                      } (${brainSearchResults.length} ${brainSearchResults.length === 1 ? 'campo' : 'campos'})`
+                    : 'Nenhuma ocorrência'}
+                </span>
+
+                <button
+                  type="button"
+                  disabled={flatOccurrences.length === 0}
+                  onClick={() => jumpToGlobalOccurrence(activeGlobalOccIndex - 1)}
+                  className={`p-1.5 rounded-lg border transition-colors cursor-pointer disabled:opacity-40 ${
+                    darkMode
+                      ? 'bg-[#111b21] border-[#222e35] hover:bg-[#202c33] text-gray-300'
+                      : 'bg-white border-gray-300 hover:bg-gray-100 text-gray-700'
+                  }`}
+                  title="Ir para ocorrência anterior"
+                >
+                  <ChevronUp className="w-3.5 h-3.5" />
+                </button>
+
+                <button
+                  type="button"
+                  disabled={flatOccurrences.length === 0}
+                  onClick={() => jumpToGlobalOccurrence(activeGlobalOccIndex + 1)}
+                  className={`p-1.5 rounded-lg border transition-colors cursor-pointer disabled:opacity-40 ${
+                    darkMode
+                      ? 'bg-[#111b21] border-[#222e35] hover:bg-[#202c33] text-gray-300'
+                      : 'bg-white border-gray-300 hover:bg-gray-100 text-gray-700'
+                  }`}
+                  title="Ir para próxima ocorrência"
+                >
+                  <ChevronDown className="w-3.5 h-3.5" />
+                </button>
+
+                {activeTab === 'identity' && brainSearchResults.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setFilterOnlyMatches((v) => !v)}
+                    className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer ${
+                      filterOnlyMatches
+                        ? 'bg-[#00a884] text-white border-[#00a884]'
+                        : darkMode
+                        ? 'bg-[#111b21] border-[#222e35] text-gray-300 hover:border-[#00a884]/50'
+                        : 'bg-white border-gray-300 text-gray-700 hover:border-[#00a884]/50'
+                    }`}
+                    title="Ocultar campos que não contêm o texto pesquisado"
+                  >
+                    Só encontrados
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Lista compacta de trechos encontrados para salto rápido e edição */}
+          {searchTerm.trim() && brainSearchResults.length > 0 && (
+            <div className="max-h-36 overflow-y-auto custom-scrollbar space-y-1 pr-1">
+              {brainSearchResults.map((res) => {
+                const firstOcc = res.occurrences[0];
+                const snippet = buildMatchSnippet(res.text, firstOcc.start, firstOcc.end);
+                return (
+                  <div
+                    key={res.id}
+                    className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border text-xs transition-colors ${
+                      darkMode
+                        ? 'bg-[#111b21] border-[#222e35] hover:border-[#00a884]/60'
+                        : 'bg-white border-gray-200 hover:border-[#00a884]/60'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => jumpToSearchResult(res)}
+                      className="flex-1 min-w-0 text-left cursor-pointer"
+                    >
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-[#00a884]/15 text-[#00a884]">
+                          {res.tabLabel}
+                        </span>
+                        <span className="font-semibold text-[11px] truncate">{res.label}</span>
+                        <span className="text-[10px] text-gray-400">
+                          ({res.occurrences.length}x)
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-gray-400 truncate mt-0.5 font-mono">
+                        {snippet.before}
+                        <mark className="bg-[#00a884]/30 text-[#00a884] font-bold px-0.5 rounded">
+                          {snippet.match}
+                        </mark>
+                        {snippet.after}
+                      </p>
+                    </button>
+
+                    <div className="flex items-center gap-1 shrink-0">
+                      {res.isMarkdownField && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const fieldMap: Record<string, { val: string; save: (v: string) => void; sub: string }> = {
+                              tone_of_voice: {
+                                val: brainConfig.tone_of_voice,
+                                save: (v) => setBrainConfig((prev) => ({ ...prev, tone_of_voice: v })),
+                                sub: 'Tom de voz e regras de comunicação da IA',
+                              },
+                              opening_hours: {
+                                val: brainConfig.opening_hours,
+                                save: (v) => setBrainConfig((prev) => ({ ...prev, opening_hours: v })),
+                                sub: 'Horários de atendimento e escala de plantão',
+                              },
+                              pricing_info: {
+                                val: brainConfig.pricing_info,
+                                save: (v) => setBrainConfig((prev) => ({ ...prev, pricing_info: v })),
+                                sub: 'Tabela de preços, planos e regras de contratação',
+                              },
+                              faq_text: {
+                                val: brainConfig.faq_text,
+                                save: (v) => setBrainConfig((prev) => ({ ...prev, faq_text: v })),
+                                sub: 'Perguntas frequentes e respostas automáticas',
+                              },
+                              observations: {
+                                val: brainConfig.observations,
+                                save: (v) => setBrainConfig((prev) => ({ ...prev, observations: v })),
+                                sub: 'Diretrizes especiais para a inteligência artificial',
+                              },
+                            };
+                            const target = fieldMap[res.fieldKey];
+                            if (target) {
+                              openMarkdownModal(res.label, target.val, target.save, target.sub);
+                            }
+                          }}
+                          className="px-2 py-1 rounded-md text-[10px] font-semibold bg-[#00a884]/15 hover:bg-[#00a884]/25 text-[#00a884] cursor-pointer"
+                          title="Abrir este texto ampliado já buscando o termo"
+                        >
+                          Ampliar
+                        </button>
+                      )}
+
+                      {res.knowledgeItem && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const k = res.knowledgeItem!;
+                            openMarkdownModal(
+                              k.title,
+                              k.content,
+                              (newVal) => handleUpdateItemContent(k.id, newVal),
+                              `Categoria: ${k.category} • Criada em: ${k.createdAt}`
+                            );
+                          }}
+                          className="px-2 py-1 rounded-md text-[10px] font-semibold bg-[#00a884]/15 hover:bg-[#00a884]/25 text-[#00a884] cursor-pointer"
+                          title="Editar instrução ampliada já buscando o termo"
+                        >
+                          Editar
+                        </button>
+                      )}
+
+                      {res.branch && (
+                        <button
+                          type="button"
+                          onClick={() => handleOpenEditBranch(res.branch!)}
+                          className="px-2 py-1 rounded-md text-[10px] font-semibold bg-[#00a884]/15 hover:bg-[#00a884]/25 text-[#00a884] cursor-pointer"
+                          title="Editar esta unidade"
+                        >
+                          Editar
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => jumpToSearchResult(res)}
+                        className={`px-2 py-1 rounded-md text-[10px] font-semibold border cursor-pointer ${
+                          darkMode
+                            ? 'border-[#2f3b43] hover:bg-[#202c33] text-gray-300'
+                            : 'border-gray-300 hover:bg-gray-100 text-gray-700'
+                        }`}
+                        title="Ir até o campo e selecionar texto"
+                      >
+                        Ir →
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
         {/* Tab 1: Identidade e Dados do Negócio */}
         {activeTab === 'identity' && (
           <div className="flex-1 overflow-y-auto p-5 space-y-6 custom-scrollbar">
@@ -971,72 +1539,155 @@ export const AIBrainModal: React.FC<AIBrainModalProps> = ({
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <div>
+                {(!filterOnlyMatches || !searchTerm.trim() || matchCountByFieldKey.business_name > 0) && (
+                <div
+                  className={
+                    highlightedFieldKey === 'business_name'
+                      ? 'ring-2 ring-[#00a884] rounded-xl p-1 -m-1 transition-all'
+                      : ''
+                  }
+                >
                   <label className="block text-xs font-semibold text-gray-400 mb-1 flex items-center gap-1">
                     <Building2 className="w-3.5 h-3.5 text-[#00a884]" />
                     <span>Nome da Empresa / Estabelecimento</span>
+                    {matchCountByFieldKey.business_name > 0 && (
+                      <span className="ml-1 px-1.5 py-0.2 rounded text-[10px] font-bold bg-[#00a884]/20 text-[#00a884]">
+                        {matchCountByFieldKey.business_name}x
+                      </span>
+                    )}
                   </label>
                   <input
+                    ref={(el) => {
+                      fieldRefs.current.business_name = el;
+                    }}
                     type="text"
                     value={brainConfig.business_name}
                     onChange={(e) => setBrainConfig({ ...brainConfig, business_name: e.target.value })}
                     placeholder="Ex: MonarcaHub, Clínica Saúde, Agência Digital, Loja Express"
                     className={`w-full px-3 py-2 rounded-xl text-xs border outline-none ${
-                      darkMode ? 'bg-[#111b21] border-[#222e35] text-[#e9edef]' : 'bg-gray-50 border-gray-200 text-[#111b21]'
+                      matchCountByFieldKey.business_name > 0
+                        ? 'border-[#00a884]/70 ' + (darkMode ? 'bg-[#111b21] text-[#e9edef]' : 'bg-emerald-50/30 text-[#111b21]')
+                        : darkMode
+                        ? 'bg-[#111b21] border-[#222e35] text-[#e9edef]'
+                        : 'bg-gray-50 border-gray-200 text-[#111b21]'
                     }`}
                   />
                 </div>
+                )}
 
-                <div>
+                {(!filterOnlyMatches || !searchTerm.trim() || matchCountByFieldKey.address > 0) && (
+                <div
+                  className={
+                    highlightedFieldKey === 'address'
+                      ? 'ring-2 ring-[#00a884] rounded-xl p-1 -m-1 transition-all'
+                      : ''
+                  }
+                >
                   <label className="block text-xs font-semibold text-gray-400 mb-1 flex items-center gap-1">
                     <MapPin className="w-3.5 h-3.5 text-[#00a884]" />
                     <span>Endereço Físico ou Região de Atendimento</span>
+                    {matchCountByFieldKey.address > 0 && (
+                      <span className="ml-1 px-1.5 py-0.2 rounded text-[10px] font-bold bg-[#00a884]/20 text-[#00a884]">
+                        {matchCountByFieldKey.address}x
+                      </span>
+                    )}
                   </label>
                   <input
+                    ref={(el) => {
+                      fieldRefs.current.address = el;
+                    }}
                     type="text"
                     value={brainConfig.address}
                     onChange={(e) => setBrainConfig({ ...brainConfig, address: e.target.value })}
                     placeholder="Ex: Av. Paulista, 1000 - São Paulo, SP / Atendimento Online em todo Brasil"
                     className={`w-full px-3 py-2 rounded-xl text-xs border outline-none ${
-                      darkMode ? 'bg-[#111b21] border-[#222e35] text-[#e9edef]' : 'bg-gray-50 border-gray-200 text-[#111b21]'
+                      matchCountByFieldKey.address > 0
+                        ? 'border-[#00a884]/70 ' + (darkMode ? 'bg-[#111b21] text-[#e9edef]' : 'bg-emerald-50/30 text-[#111b21]')
+                        : darkMode
+                        ? 'bg-[#111b21] border-[#222e35] text-[#e9edef]'
+                        : 'bg-gray-50 border-gray-200 text-[#111b21]'
                     }`}
                   />
                 </div>
+                )}
 
-                <div>
+                {(!filterOnlyMatches || !searchTerm.trim() || matchCountByFieldKey.pix_key > 0) && (
+                <div
+                  className={
+                    highlightedFieldKey === 'pix_key'
+                      ? 'ring-2 ring-[#00a884] rounded-xl p-1 -m-1 transition-all'
+                      : ''
+                  }
+                >
                   <label className="block text-xs font-semibold text-gray-400 mb-1 flex items-center gap-1">
                     <CreditCard className="w-3.5 h-3.5 text-[#00a884]" />
                     <span>Chave PIX Oficial (para Vendas/Recebimentos)</span>
+                    {matchCountByFieldKey.pix_key > 0 && (
+                      <span className="ml-1 px-1.5 py-0.2 rounded text-[10px] font-bold bg-[#00a884]/20 text-[#00a884]">
+                        {matchCountByFieldKey.pix_key}x
+                      </span>
+                    )}
                   </label>
                   <input
+                    ref={(el) => {
+                      fieldRefs.current.pix_key = el;
+                    }}
                     type="text"
                     value={brainConfig.pix_key}
                     onChange={(e) => setBrainConfig({ ...brainConfig, pix_key: e.target.value })}
                     placeholder="CNPJ, e-mail, celular ou chave aleatória"
                     className={`w-full px-3 py-2 rounded-xl text-xs border outline-none ${
-                      darkMode ? 'bg-[#111b21] border-[#222e35] text-[#e9edef]' : 'bg-gray-50 border-gray-200 text-[#111b21]'
+                      matchCountByFieldKey.pix_key > 0
+                        ? 'border-[#00a884]/70 ' + (darkMode ? 'bg-[#111b21] text-[#e9edef]' : 'bg-emerald-50/30 text-[#111b21]')
+                        : darkMode
+                        ? 'bg-[#111b21] border-[#222e35] text-[#e9edef]'
+                        : 'bg-gray-50 border-gray-200 text-[#111b21]'
                     }`}
                   />
                 </div>
+                )}
 
-                <div>
+                {(!filterOnlyMatches || !searchTerm.trim() || matchCountByFieldKey.test_number > 0) && (
+                <div
+                  className={
+                    highlightedFieldKey === 'test_number'
+                      ? 'ring-2 ring-[#00a884] rounded-xl p-1 -m-1 transition-all'
+                      : ''
+                  }
+                >
                   <label className="block text-xs font-semibold text-gray-400 mb-1 flex items-center gap-1">
                     <Bot className="w-3.5 h-3.5 text-[#00a884]" />
                     <span>Telefone de Testes / Sandbox</span>
+                    {matchCountByFieldKey.test_number > 0 && (
+                      <span className="ml-1 px-1.5 py-0.2 rounded text-[10px] font-bold bg-[#00a884]/20 text-[#00a884]">
+                        {matchCountByFieldKey.test_number}x
+                      </span>
+                    )}
                   </label>
                   <input
+                    ref={(el) => {
+                      fieldRefs.current.test_number = el;
+                    }}
                     type="text"
                     value={brainConfig.test_number}
                     onChange={(e) => setBrainConfig({ ...brainConfig, test_number: e.target.value })}
                     placeholder="+55 51 9999-9999"
                     className={`w-full px-3 py-2 rounded-xl text-xs border outline-none ${
-                      darkMode ? 'bg-[#111b21] border-[#222e35] text-[#e9edef]' : 'bg-gray-50 border-gray-200 text-[#111b21]'
+                      matchCountByFieldKey.test_number > 0
+                        ? 'border-[#00a884]/70 ' + (darkMode ? 'bg-[#111b21] text-[#e9edef]' : 'bg-emerald-50/30 text-[#111b21]')
+                        : darkMode
+                        ? 'bg-[#111b21] border-[#222e35] text-[#e9edef]'
+                        : 'bg-gray-50 border-gray-200 text-[#111b21]'
                     }`}
                   />
                 </div>
+                )}
               </div>
 
               {/* Seção: Unidades & Filiais da Empresa (coluna branches em cerebro_ia) */}
+              {(!filterOnlyMatches ||
+                !searchTerm.trim() ||
+                branchesList.some((b) => matchCountByFieldKey[`branch_${b.unidade_id}`] > 0)) && (
               <div
                 className={`mt-6 p-4 rounded-2xl border transition-all ${
                   darkMode ? 'bg-[#111b21]/70 border-[#222e35]' : 'bg-gray-50/90 border-gray-200'
@@ -1092,13 +1743,29 @@ export const AIBrainModal: React.FC<AIBrainModalProps> = ({
                   </div>
                 ) : (
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                    {branchesList.map((branch) => {
+                    {branchesList
+                      .filter(
+                        (b) =>
+                          !filterOnlyMatches ||
+                          !searchTerm.trim() ||
+                          matchCountByFieldKey[`branch_${b.unidade_id}`] > 0
+                      )
+                      .map((branch) => {
                       const linkedChannel = channels.find((c) => c.id === branch.channel_id);
+                      const branchFieldKey = `branch_${branch.unidade_id}`;
+                      const branchMatchCount = matchCountByFieldKey[branchFieldKey] || 0;
                       return (
                         <div
                           key={branch.unidade_id}
+                          ref={(el) => {
+                            fieldRefs.current[branchFieldKey] = el;
+                          }}
                           className={`p-3 rounded-xl border flex flex-col justify-between gap-2.5 transition-all ${
-                            darkMode
+                            highlightedFieldKey === branchFieldKey
+                              ? 'ring-2 ring-[#00a884] border-[#00a884]'
+                              : branchMatchCount > 0
+                              ? 'border-[#00a884]/70 ' + (darkMode ? 'bg-[#182229]' : 'bg-emerald-50/30')
+                              : darkMode
                               ? 'bg-[#182229] border-[#222e35] hover:border-[#00a884]/50'
                               : 'bg-white border-gray-200 hover:border-[#00a884]/50 shadow-xs'
                           }`}
@@ -1192,8 +1859,10 @@ export const AIBrainModal: React.FC<AIBrainModalProps> = ({
                   </div>
                 )}
               </div>
+              )}
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mt-4">
+                {(!filterOnlyMatches || !searchTerm.trim() || matchCountByFieldKey.tone_of_voice > 0) && (
                 <div>
                   <MarkdownTextBox
                     label="Tom de Voz da IA & Diretrizes de Linguagem"
@@ -1204,12 +1873,24 @@ export const AIBrainModal: React.FC<AIBrainModalProps> = ({
                     rows={3}
                     darkMode={darkMode}
                     helperText="Suporta formatação Markdown (ex: - tópicos, **destaques**, etc.)"
+                    textareaRef={(el) => {
+                      fieldRefs.current.tone_of_voice = el;
+                    }}
+                    forceMode={markdownForceMode.tone_of_voice}
+                    searchMatchCount={matchCountByFieldKey.tone_of_voice || 0}
+                    isSearchHighlighted={highlightedFieldKey === 'tone_of_voice'}
+                    onJumpNextMatch={() => {
+                      const res = brainSearchResults.find((r) => r.fieldKey === 'tone_of_voice');
+                      if (res) jumpToSearchResult(res);
+                    }}
                     onExpand={(title, val, onSave) =>
                       openMarkdownModal(title, val, onSave, 'Tom de voz e regras de comunicação da IA')
                     }
                   />
                 </div>
+                )}
 
+                {(!filterOnlyMatches || !searchTerm.trim() || matchCountByFieldKey.opening_hours > 0) && (
                 <div>
                   <MarkdownTextBox
                     label="Horário de Atendimento Humano & Funcionamento"
@@ -1220,14 +1901,26 @@ export const AIBrainModal: React.FC<AIBrainModalProps> = ({
                     rows={3}
                     darkMode={darkMode}
                     helperText="Suporta tabelas e escalas de plantão em Markdown."
+                    textareaRef={(el) => {
+                      fieldRefs.current.opening_hours = el;
+                    }}
+                    forceMode={markdownForceMode.opening_hours}
+                    searchMatchCount={matchCountByFieldKey.opening_hours || 0}
+                    isSearchHighlighted={highlightedFieldKey === 'opening_hours'}
+                    onJumpNextMatch={() => {
+                      const res = brainSearchResults.find((r) => r.fieldKey === 'opening_hours');
+                      if (res) jumpToSearchResult(res);
+                    }}
                     onExpand={(title, val, onSave) =>
                       openMarkdownModal(title, val, onSave, 'Horários de atendimento e escala de plantão')
                     }
                   />
                 </div>
+                )}
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mt-4">
+                {(!filterOnlyMatches || !searchTerm.trim() || matchCountByFieldKey.pricing_info > 0) && (
                 <div>
                   <MarkdownTextBox
                     label="Tabela de Preços, Planos ou Serviços"
@@ -1238,12 +1931,24 @@ export const AIBrainModal: React.FC<AIBrainModalProps> = ({
                     rows={4}
                     darkMode={darkMode}
                     helperText="Dica: clique no ícone de olho para ver prévia ou em Ampliar para tela cheia."
+                    textareaRef={(el) => {
+                      fieldRefs.current.pricing_info = el;
+                    }}
+                    forceMode={markdownForceMode.pricing_info}
+                    searchMatchCount={matchCountByFieldKey.pricing_info || 0}
+                    isSearchHighlighted={highlightedFieldKey === 'pricing_info'}
+                    onJumpNextMatch={() => {
+                      const res = brainSearchResults.find((r) => r.fieldKey === 'pricing_info');
+                      if (res) jumpToSearchResult(res);
+                    }}
                     onExpand={(title, val, onSave) =>
                       openMarkdownModal(title, val, onSave, 'Tabela de preços, planos e regras de contratação')
                     }
                   />
                 </div>
+                )}
 
+                {(!filterOnlyMatches || !searchTerm.trim() || matchCountByFieldKey.faq_text > 0) && (
                 <div>
                   <MarkdownTextBox
                     label="FAQ & Dúvidas Rápidas (Texto Geral)"
@@ -1254,13 +1959,25 @@ export const AIBrainModal: React.FC<AIBrainModalProps> = ({
                     rows={4}
                     darkMode={darkMode}
                     helperText="Dica: use # Pergunta e parágrafos para respostas bem formatadas."
+                    textareaRef={(el) => {
+                      fieldRefs.current.faq_text = el;
+                    }}
+                    forceMode={markdownForceMode.faq_text}
+                    searchMatchCount={matchCountByFieldKey.faq_text || 0}
+                    isSearchHighlighted={highlightedFieldKey === 'faq_text'}
+                    onJumpNextMatch={() => {
+                      const res = brainSearchResults.find((r) => r.fieldKey === 'faq_text');
+                      if (res) jumpToSearchResult(res);
+                    }}
                     onExpand={(title, val, onSave) =>
                       openMarkdownModal(title, val, onSave, 'Perguntas frequentes e respostas automáticas')
                     }
                   />
                 </div>
+                )}
               </div>
 
+              {(!filterOnlyMatches || !searchTerm.trim() || matchCountByFieldKey.observations > 0) && (
               <div className="mt-4">
                 <MarkdownTextBox
                   label="Observações & Diretrizes Especiais do Estabelecimento"
@@ -1271,11 +1988,39 @@ export const AIBrainModal: React.FC<AIBrainModalProps> = ({
                   rows={3}
                   darkMode={darkMode}
                   helperText="Instruções críticas e regras gerais para o atendimento inteligente."
+                  textareaRef={(el) => {
+                    fieldRefs.current.observations = el;
+                  }}
+                  forceMode={markdownForceMode.observations}
+                  searchMatchCount={matchCountByFieldKey.observations || 0}
+                  isSearchHighlighted={highlightedFieldKey === 'observations'}
+                  onJumpNextMatch={() => {
+                    const res = brainSearchResults.find((r) => r.fieldKey === 'observations');
+                    if (res) jumpToSearchResult(res);
+                  }}
                   onExpand={(title, val, onSave) =>
                     openMarkdownModal(title, val, onSave, 'Diretrizes especiais para a inteligência artificial')
                   }
                 />
               </div>
+              )}
+
+              {filterOnlyMatches &&
+                searchTerm.trim() &&
+                brainSearchResults.filter((r) => r.tab === 'identity').length === 0 && (
+                  <div className="mt-4 p-6 rounded-xl border border-dashed border-gray-700/40 text-center text-xs text-gray-400 space-y-2">
+                    <p>Nenhuma ocorrência encontrada na aba de Identidade & Dados do Negócio.</p>
+                    {brainSearchResults.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => jumpToSearchResult(brainSearchResults[0])}
+                        className="px-3 py-1.5 rounded-lg bg-[#00a884]/20 text-[#00a884] font-semibold cursor-pointer"
+                      >
+                        Ver resultados em {brainSearchResults[0].tabLabel}
+                      </button>
+                    )}
+                  </div>
+                )}
             </div>
 
             {/* Salvar Botão */}
@@ -1300,26 +2045,15 @@ export const AIBrainModal: React.FC<AIBrainModalProps> = ({
         {/* Tab 2: Base de Conhecimento & Regras Modulares */}
         {activeTab === 'knowledge' && (
           <div className="flex-1 flex flex-col min-h-0 overflow-hidden">
-            {/* Top Controls: Search + Add Button */}
-            <div className="p-4 border-b border-gray-700/20 flex flex-col sm:flex-row gap-3 items-center justify-between shrink-0">
-              <div
-                className={`relative flex-1 w-full flex items-center px-3 py-2 rounded-xl border ${
-                  darkMode ? 'bg-[#111b21] border-[#222e35]' : 'bg-gray-100 border-gray-200'
-                }`}
-              >
-                <Search className="w-4 h-4 text-gray-400 mr-2 shrink-0" />
-                <input
-                  type="text"
-                  placeholder="Buscar instrução ou regra na base de conhecimento..."
-                  value={searchTerm}
-                  onChange={(e) => setSearchTerm(e.target.value)}
-                  className="bg-transparent border-none text-xs w-full focus:outline-none placeholder:text-gray-500"
-                />
-              </div>
+            {/* Top Controls: Nova Instrução */}
+            <div className="px-4 py-2.5 border-b border-gray-700/20 flex items-center justify-between gap-3 shrink-0">
+              <span className="text-xs text-gray-400">
+                Regras modulares, proibições e instruções complementares da IA
+              </span>
 
               <button
                 onClick={() => setShowAddForm(!showAddForm)}
-                className="w-full sm:w-auto px-4 py-2 rounded-xl bg-[#00a884] hover:bg-[#02906f] text-white text-xs font-bold flex items-center justify-center gap-1.5 transition-all shadow-sm shrink-0 cursor-pointer"
+                className="px-4 py-2 rounded-xl bg-[#00a884] hover:bg-[#02906f] text-white text-xs font-bold flex items-center justify-center gap-1.5 transition-all shadow-sm shrink-0 cursor-pointer"
               >
                 <Plus className="w-4 h-4" />
                 <span>{showAddForm ? 'Fechar Formulário' : 'Nova Instrução'}</span>
@@ -1642,11 +2376,19 @@ export const AIBrainModal: React.FC<AIBrainModalProps> = ({
                   <p>Nenhuma instrução encontrada nesta categoria.</p>
                 </div>
               ) : (
-                filteredItems.map((item) => (
+                filteredItems.map((item) => {
+                  const kFieldKey = `knowledge_${item.id}`;
+                  const isHighlighted = highlightedFieldKey === kFieldKey;
+                  return (
                   <div
                     key={item.id}
+                    ref={(el) => {
+                      fieldRefs.current[kFieldKey] = el;
+                    }}
                     className={`p-3.5 rounded-xl border flex flex-col items-start justify-between gap-3 transition-colors ${
-                      darkMode
+                      isHighlighted
+                        ? 'ring-2 ring-[#00a884] border-[#00a884]'
+                        : darkMode
                         ? 'bg-[#111b21] border-[#222e35] hover:border-gray-600'
                         : 'bg-gray-50 border-gray-200 hover:border-gray-300'
                     }`}
@@ -1655,7 +2397,9 @@ export const AIBrainModal: React.FC<AIBrainModalProps> = ({
                       <div className="flex items-center justify-between gap-2 flex-wrap">
                         <div className="flex items-center gap-2 flex-wrap min-w-0">
                           {getCategoryBadge(item.category)}
-                          <span className="font-bold text-xs truncate max-w-xs sm:max-w-md">{item.title}</span>
+                          <span className="font-bold text-xs truncate max-w-xs sm:max-w-md">
+                            {searchTerm.trim() ? renderHighlightedSnippet(item.title, searchTerm) : item.title}
+                          </span>
                           {item.priority === 'restricao' && (
                             <span className="px-1.5 py-0.2 rounded text-[9px] font-bold bg-red-500/20 text-red-400 border border-red-500/30">
                               Crítica
@@ -1738,7 +2482,7 @@ export const AIBrainModal: React.FC<AIBrainModalProps> = ({
                         </div>
                       ) : (
                         <p className="text-xs text-gray-300 leading-relaxed font-mono text-[11px] bg-black/10 dark:bg-black/30 p-2.5 rounded-xl break-words whitespace-pre-wrap">
-                          {item.content}
+                          {searchTerm.trim() ? renderHighlightedSnippet(item.content, searchTerm) : item.content}
                         </p>
                       )}
 
@@ -1750,7 +2494,8 @@ export const AIBrainModal: React.FC<AIBrainModalProps> = ({
                       </div>
                     </div>
                   </div>
-                ))
+                  );
+                })
               )}
             </div>
 
@@ -2145,6 +2890,9 @@ export const AIBrainModal: React.FC<AIBrainModalProps> = ({
                       <div className="relative">
                         <Phone className="w-3.5 h-3.5 absolute left-3 top-3 text-gray-500" />
                         <input
+                          ref={(el) => {
+                            fieldRefs.current.human_handoff_phone = el;
+                          }}
                           type="text"
                           value={brainConfig.human_handoff_phone || ''}
                           onChange={(e) =>
@@ -2167,6 +2915,9 @@ export const AIBrainModal: React.FC<AIBrainModalProps> = ({
                         Modelo de aviso de transferência (opcional):
                       </label>
                       <input
+                        ref={(el) => {
+                          fieldRefs.current.human_handoff_message = el;
+                        }}
                         type="text"
                         value={brainConfig.human_handoff_message || ''}
                         onChange={(e) =>
@@ -2555,6 +3306,7 @@ export const AIBrainModal: React.FC<AIBrainModalProps> = ({
         onSave={markdownModal.onSave}
         darkMode={darkMode}
         readOnly={markdownModal.readOnly}
+        initialSearchQuery={searchTerm}
       />
     </div>
   );
