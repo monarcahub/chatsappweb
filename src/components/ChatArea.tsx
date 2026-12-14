@@ -63,6 +63,7 @@ import { WhatsAppFormattedText, applyWhatsAppFormatting } from '../utils/whatsap
 import { WhatsAppFormatToolbar } from './WhatsAppFormatToolbar';
 import { TelegramIcon } from './TelegramIcon';
 import { QuickReply } from '../types';
+import { resolveConversationChannelInfo, ChannelSummary } from '../utils/channelDisplay';
 import { QuickRepliesMenu } from './QuickRepliesMenu';
 import {
   detectSlashTrigger,
@@ -102,6 +103,7 @@ interface ChatAreaProps {
   onEnsureQuickRepliesFresh?: (accountId?: string | null) => void;
   onRetryQuickReplies?: (accountId: string) => void;
   onOpenQuickRepliesManager?: (accountId?: string, startCreate?: boolean) => void;
+  connectedChannels?: ChannelSummary[];
 }
 
 export const ChatArea: React.FC<ChatAreaProps> = ({
@@ -131,6 +133,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   onEnsureQuickRepliesFresh,
   onRetryQuickReplies,
   onOpenQuickRepliesManager,
+  connectedChannels = [],
 }) => {
   const [inputText, setInputText] = useState('');
   const [textSelection, setTextSelection] = useState<{ start: number; end: number } | null>(null);
@@ -973,6 +976,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
 
   const { contact } = conversation;
   const convStatus: ConversationStatus = conversation.status || 'ai';
+  const channelInfo = resolveConversationChannelInfo(conversation, connectedChannels);
 
   // Canal de origem
   const getChannelBadge = () => {
@@ -982,7 +986,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
         return (
           <span
             className={`w-4 h-4 rounded-full bg-[#0088cc] text-white flex items-center justify-center shadow-xs ring-2 ${ringClass} shrink-0`}
-            title="Telegram"
+            title={channelInfo.displayName}
           >
             <TelegramIcon className="w-2.5 h-2.5" />
           </span>
@@ -991,7 +995,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
         return (
           <span
             className={`w-4 h-4 rounded-full bg-gradient-to-tr from-[#f09433] via-[#e6683c] to-[#bc1888] text-white flex items-center justify-center shadow-xs ring-2 ${ringClass} shrink-0`}
-            title="Instagram Direct"
+            title={channelInfo.displayName}
           >
             <Instagram className="w-2.5 h-2.5" />
           </span>
@@ -1000,7 +1004,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
         return (
           <span
             className={`w-4 h-4 rounded-full bg-[#00a884] text-white flex items-center justify-center shadow-xs ring-2 ${ringClass} shrink-0`}
-            title="Chat do Site"
+            title={channelInfo.displayName}
           >
             <Globe className="w-2.5 h-2.5" />
           </span>
@@ -1010,7 +1014,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
         return (
           <span
             className={`w-4 h-4 rounded-full bg-[#25d366] text-white flex items-center justify-center shadow-xs ring-2 ${ringClass} shrink-0`}
-            title="WhatsApp Oficial"
+            title={channelInfo.displayName}
           >
             <MessageSquare className="w-2.5 h-2.5 fill-current" />
           </span>
@@ -1097,11 +1101,11 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
           /* STANDARD WHATSAPP HEADER */
           <>
             {/* Left: Voltar (mobile) + Foto + Nome */}
-            <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+            <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-1">
               <button
                 id="btn-chat-back"
                 onClick={onBackToConversations}
-                className={`p-1.5 rounded-full items-center justify-center transition-colors ${
+                className={`p-1.5 rounded-full items-center justify-center transition-colors shrink-0 ${
                   darkMode ? 'hover:bg-[#374248] text-[#aebac1]' : 'hover:bg-[#e9edef] text-[#54656f]'
                 } ${isMobileMode ? 'flex' : 'flex md:hidden'}`}
                 title="Voltar para conversas"
@@ -1111,8 +1115,8 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
 
               <div
                 onClick={onToggleRightPanel}
-                className="flex items-center gap-2.5 cursor-pointer group min-w-0 py-0.5"
-                title="Ver dados do contato e CRM"
+                className="flex items-center gap-2.5 cursor-pointer group min-w-0 flex-1 py-0.5"
+                title={`Canal: ${channelInfo.displayName} • Ver dados do contato e CRM`}
               >
                 <div className="relative shrink-0 w-10 h-10">
                   <img
@@ -1125,9 +1129,9 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                   </div>
                 </div>
 
-                <div className="min-w-0">
-                  <div className="font-semibold text-sm sm:text-base truncate flex items-center gap-1.5">
-                    <span>{contact.name}</span>
+                <div className="min-w-0 flex-1">
+                  <div className="font-semibold text-sm sm:text-base flex items-center gap-1.5 min-w-0">
+                    <span className="truncate">{contact.name}</span>
                     {conversation.isFavorite && (
                       <Heart className="w-3.5 h-3.5 text-rose-500 fill-rose-500 inline shrink-0" />
                     )}
@@ -1138,18 +1142,50 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                         title="Esta conversa está arquivada"
                       >
                         <Archive className="w-3 h-3" />
-                        <span>Arquivada</span>
+                        <span className="hidden sm:inline">Arquivada</span>
                       </span>
                     )}
                   </div>
-                  <div className="text-[11px] text-[#53bdeb] hover:underline cursor-pointer flex items-center gap-1">
-                    <span>
+                  <div className="text-[11px] flex items-center gap-1.5 min-w-0 mt-0.5">
+                    <span
+                      id="chat-header-channel-name"
+                      className={`inline-flex items-center gap-1 min-w-0 truncate font-medium px-1.5 py-[1px] rounded border leading-tight ${
+                        channelInfo.channelType === 'instagram'
+                          ? darkMode
+                            ? 'bg-pink-500/15 text-pink-300 border-pink-500/30'
+                            : 'bg-pink-50 text-pink-700 border-pink-200'
+                          : channelInfo.channelType === 'telegram'
+                          ? darkMode
+                            ? 'bg-sky-500/15 text-sky-300 border-sky-500/30'
+                            : 'bg-sky-50 text-sky-700 border-sky-200'
+                          : channelInfo.channelType === 'webchat'
+                          ? darkMode
+                            ? 'bg-teal-500/15 text-teal-300 border-teal-500/30'
+                            : 'bg-teal-50 text-teal-700 border-teal-200'
+                          : darkMode
+                          ? 'bg-[#25d366]/15 text-[#4ade80] border-[#25d366]/30'
+                          : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                      }`}
+                      title={`Via: ${channelInfo.displayName}${channelInfo.identifier ? ` (${channelInfo.identifier})` : ''}`}
+                    >
+                      {channelInfo.channelType === 'instagram' ? (
+                        <Instagram className="w-2.5 h-2.5 shrink-0" />
+                      ) : channelInfo.channelType === 'telegram' ? (
+                        <TelegramIcon className="w-2.5 h-2.5 shrink-0" />
+                      ) : channelInfo.channelType === 'webchat' ? (
+                        <Globe className="w-2.5 h-2.5 shrink-0" />
+                      ) : (
+                        <MessageSquare className="w-2.5 h-2.5 shrink-0" />
+                      )}
+                      <span className="truncate">Via: {channelInfo.displayName}</span>
+                    </span>
+                    <span className="text-[#53bdeb] group-hover:underline cursor-pointer shrink-0">
                       {isMobileMode ? (
-                        'Ver CRM'
+                        '• CRM'
                       ) : (
                         <>
-                          <span className="md:hidden">Ver CRM</span>
-                          <span className="hidden md:inline">Clique para ver dados do CRM</span>
+                          <span className="sm:hidden">• CRM</span>
+                          <span className="hidden sm:inline">• Ver dados do CRM</span>
                         </>
                       )}
                     </span>
@@ -1159,7 +1195,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
             </div>
 
             {/* Right: Controles Human Takeover + Ações Desktop */}
-            <div className="flex items-center gap-1 sm:gap-2">
+            <div className="flex items-center gap-1 sm:gap-2 shrink-0">
               {/* STATUS HUMAN TAKEOVER */}
               <div className="flex items-center gap-1 sm:gap-1.5 mr-1">
                 {convStatus === 'ai' && (

@@ -43,6 +43,7 @@ import { formatSaoPauloDate, formatAudioDuration } from '../utils/dateFormat';
 import { TopMoreMenuDropdown } from './TopMoreMenuDropdown';
 import { ConversationContextMenu } from './ConversationContextMenu';
 import { TelegramIcon } from './TelegramIcon';
+import { resolveConversationChannelInfo, ChannelSummary } from '../utils/channelDisplay';
 import { supabase, isSupabaseConfigured, ensureSupabaseConfig } from '../lib/supabase';
 import {
   requestBrowserNotificationPermission,
@@ -70,7 +71,7 @@ interface SidebarProps {
   realtimeLatencyMs?: number | null;
   currentAccount?: Account | null;
   availableAccounts?: Account[];
-  connectedChannels?: Array<{ id?: string; name?: string; type: ChannelType; is_active?: boolean }>;
+  connectedChannels?: ChannelSummary[];
   onSwitchAccount?: (id: string) => void;
   onLogout?: () => void;
   onOpenSettings?: () => void;
@@ -201,7 +202,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   };
 
   // Busca canais internos da conta caso não venham preenchidos via prop
-  const [internalChannels, setInternalChannels] = useState<Array<{ id: string; name: string; type: ChannelType; config?: any }>>([]);
+  const [internalChannels, setInternalChannels] = useState<ChannelSummary[]>([]);
 
   useEffect(() => {
     if (!currentAccount?.id) {
@@ -254,12 +255,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
     };
   }, [currentAccount?.id, availableAccounts]);
 
+  // Todos os canais conhecidos (incluindo pausados/inativos) para resolver o nome da conexão nas conversas
+  const allKnownChannels = useMemo<ChannelSummary[]>(() => {
+    return connectedChannels && connectedChannels.length > 0 ? connectedChannels : internalChannels;
+  }, [connectedChannels, internalChannels]);
+
   // Lista dos canais individuais conectados da empresa selecionada (com nome, tipo e id)
   const connectedChannelsList = useMemo(() => {
     const listMap = new Map<string, { id: string; name: string; type: ChannelType; is_active?: boolean }>();
 
-    const pool = (connectedChannels && connectedChannels.length > 0 ? connectedChannels : internalChannels)
-      .filter((ch: any) => ch && ch.is_active !== false);
+    const pool = allKnownChannels.filter((ch: any) => ch && ch.is_active !== false);
 
     for (const ch of pool) {
       const id = String(ch.id || ch.name || `${ch.type}-${Math.random()}`);
@@ -292,7 +297,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     }
 
     return Array.from(listMap.values());
-  }, [connectedChannels, internalChannels, conversations]);
+  }, [allKnownChannels, conversations]);
 
   // Reseta canal selecionado se ele não estiver nos canais conectados da empresa
   useEffect(() => {
@@ -422,7 +427,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
       const matchPhone = conv.contact.phone?.toLowerCase().includes(term);
       const matchMessage = conv.lastMessage.text.toLowerCase().includes(term);
       const matchTags = (conv.contact.tags || []).some((t) => t.name.toLowerCase().includes(term));
-      return matchName || matchPhone || matchMessage || matchTags;
+      const matchChannel = resolveConversationChannelInfo(conv, allKnownChannels)
+        .displayName.toLowerCase()
+        .includes(term);
+      return matchName || matchPhone || matchMessage || matchTags || matchChannel;
     }
 
     return true;
@@ -1325,6 +1333,24 @@ export const Sidebar: React.FC<SidebarProps> = ({
           sortedConversations.map((conv) => {
             const isSelected = selectedId === conv.id;
             const convDate = formatSaoPauloDate(conv.updatedAt || conv.lastMessage.timestamp);
+            const channelInfo = resolveConversationChannelInfo(conv, allKnownChannels);
+
+            const channelChipStyle =
+              channelInfo.channelType === 'instagram'
+                ? darkMode
+                  ? 'bg-pink-500/10 text-pink-300 border-pink-500/25'
+                  : 'bg-pink-50 text-pink-700 border-pink-200'
+                : channelInfo.channelType === 'telegram'
+                ? darkMode
+                  ? 'bg-sky-500/10 text-sky-300 border-sky-500/25'
+                  : 'bg-sky-50 text-sky-700 border-sky-200'
+                : channelInfo.channelType === 'webchat'
+                ? darkMode
+                  ? 'bg-teal-500/10 text-teal-300 border-teal-500/25'
+                  : 'bg-teal-50 text-teal-700 border-teal-200'
+                : darkMode
+                ? 'bg-[#25d366]/10 text-[#4ade80] border-[#25d366]/25'
+                : 'bg-emerald-50 text-emerald-700 border-emerald-200';
 
             return (
               <div
@@ -1381,6 +1407,25 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       }`}
                     >
                       {convDate}
+                    </span>
+                  </div>
+
+                  {/* Line 1.5: Connected Channel Name Badge */}
+                  <div className="flex items-center gap-1.5 mb-0.5 min-w-0">
+                    <span
+                      className={`inline-flex items-center gap-1 px-1.5 py-[1px] rounded text-[10px] font-medium max-w-full truncate border leading-tight ${channelChipStyle}`}
+                      title={`Conexão: ${channelInfo.displayName}${channelInfo.identifier ? ` (${channelInfo.identifier})` : ''}`}
+                    >
+                      {channelInfo.channelType === 'instagram' ? (
+                        <Instagram className="w-2.5 h-2.5 shrink-0" />
+                      ) : channelInfo.channelType === 'telegram' ? (
+                        <TelegramIcon className="w-2.5 h-2.5 shrink-0" />
+                      ) : channelInfo.channelType === 'webchat' ? (
+                        <Globe className="w-2.5 h-2.5 shrink-0" />
+                      ) : (
+                        <MessageSquare className="w-2.5 h-2.5 shrink-0" />
+                      )}
+                      <span className="truncate">{channelInfo.displayName}</span>
                     </span>
                   </div>
 

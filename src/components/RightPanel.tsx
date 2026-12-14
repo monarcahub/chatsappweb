@@ -25,9 +25,13 @@ import {
 } from 'lucide-react';
 import { Contact, AIStatus, Tag, CRMStage, ConversationStatus } from '../types';
 import { TelegramIcon } from './TelegramIcon';
+import { resolveConversationChannelInfo, ChannelSummary } from '../utils/channelDisplay';
 
 interface RightPanelProps {
   contact: Contact;
+  channelId?: string;
+  channelName?: string;
+  connectedChannels?: ChannelSummary[];
   onClose: () => void;
   onUpdateAIStatus: (status: AIStatus) => void;
   onToggleCoexistence: () => void;
@@ -57,6 +61,9 @@ export const PRESET_TAG_COLORS = [
 
 export const RightPanel: React.FC<RightPanelProps> = ({
   contact,
+  channelId,
+  channelName,
+  connectedChannels = [],
   onClose,
   onUpdateAIStatus,
   onToggleCoexistence,
@@ -127,8 +134,19 @@ export const RightPanel: React.FC<RightPanelProps> = ({
     return 'novo_lead';
   })();
 
+  const channelInfo = resolveConversationChannelInfo(
+    { channelId: channelId || contact.channelId, channelName, contact },
+    connectedChannels
+  );
+
+  const channelCombinedLabel =
+    channelInfo.hasCustomName &&
+    channelInfo.displayName.toLowerCase() !== channelInfo.platformLabel.toLowerCase()
+      ? `${channelInfo.platformLabel} • ${channelInfo.displayName}`
+      : channelInfo.platformLabel;
+
   const getChannelIcon = () => {
-    switch (contact.channel) {
+    switch (channelInfo.channelType) {
       case 'telegram':
         return <TelegramIcon className="w-4 h-4 text-[#0088cc]" />;
       case 'instagram':
@@ -195,7 +213,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                   ? 'bg-[#00a884] text-white'
                   : 'bg-[#25d366] text-white'
               }`}
-              title={`Canal: ${contact.channel.toUpperCase()}`}
+              title={`Canal: ${channelCombinedLabel}`}
             >
               {contact.channel === 'telegram' ? (
                 <TelegramIcon className="w-3.5 h-3.5" />
@@ -256,22 +274,28 @@ export const RightPanel: React.FC<RightPanelProps> = ({
 
           {/* Dados cadastrais */}
           <div className="w-full mt-3 pt-3 border-t border-gray-700/30 text-xs space-y-1.5 text-left">
-            <div className="flex items-center gap-2 text-gray-400">
-              <span className="shrink-0">{getChannelIcon()}</span>
-              <span className="truncate font-medium text-[#e9edef]">
-                {contact.channel === 'telegram'
-                  ? 'Telegram'
-                  : contact.channel === 'whatsapp'
-                  ? 'WhatsApp Oficial'
-                  : contact.channel === 'instagram'
-                  ? 'Instagram Direct'
-                  : 'Chat do Site'}
-              </span>
+            <div className="flex items-start gap-2 text-gray-400">
+              <span className="shrink-0 mt-0.5">{getChannelIcon()}</span>
+              <div className="min-w-0 flex-1">
+                <div
+                  id="right-panel-channel-name"
+                  className={`font-medium truncate ${darkMode ? 'text-[#e9edef]' : 'text-[#111b21]'}`}
+                  title={channelCombinedLabel}
+                >
+                  {channelCombinedLabel}
+                </div>
+                {channelInfo.identifier &&
+                  channelInfo.identifier.toLowerCase() !== channelInfo.displayName.toLowerCase() && (
+                    <div className={`text-[11px] truncate ${darkMode ? 'text-[#8696a0]' : 'text-gray-500'}`}>
+                      Conexão: {channelInfo.identifier}
+                    </div>
+                  )}
+              </div>
             </div>
             {contact.phone && (
               <div className="flex items-center gap-2 text-gray-400">
                 <Phone className="w-3.5 h-3.5 shrink-0" />
-                <span className="truncate text-gray-300">{contact.phone}</span>
+                <span className={`truncate ${darkMode ? 'text-gray-300' : 'text-gray-700'}`}>{contact.phone}</span>
               </div>
             )}
             {contact.instagramUsername && (
@@ -608,6 +632,8 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                   contact_id: contact.id,
                   name: contact.name,
                   channel: contact.channel,
+                  channel_id: channelId || contact.channelId,
+                  channel_name: channelInfo.displayName,
                   crm_stage: currentStageKey,
                   tags: contact.tags.map((t) => t.name),
                   ai_status: contact.aiStatus,

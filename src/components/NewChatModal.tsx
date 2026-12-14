@@ -75,11 +75,15 @@ export const APPROVED_META_TEMPLATES: MetaTemplateOption[] = [
 
 interface ConnectedChannelItem {
   id?: string;
+  account_id?: string;
+  accountId?: string;
   name?: string;
   type: ChannelType;
   is_active?: boolean;
   config?: any;
 }
+
+const UUID_REGEX_MODAL = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 interface NewChatModalProps {
   isOpen: boolean;
@@ -148,11 +152,44 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
   const [customMessageText, setCustomMessageText] = useState('Olá! Como posso ajudar você hoje?');
   const [isSending, setIsSending] = useState(false);
   const [sendSuccess, setSendSuccess] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+
+  const sanitizedAllowedAccountIds = useMemo(
+    () =>
+      Array.from(
+        new Set(
+          (allowedAccountIds || [])
+            .map((id) => (typeof id === 'string' ? id.trim() : ''))
+            .filter((id) => Boolean(id) && id !== 'all' && UUID_REGEX_MODAL.test(id))
+        )
+      ),
+    [allowedAccountIds]
+  );
+
+  const sanitizedCurrentAccountId = useMemo(() => {
+    const trimmed = typeof currentAccountId === 'string' ? currentAccountId.trim() : '';
+    if (!trimmed || trimmed === 'all' || !UUID_REGEX_MODAL.test(trimmed)) return '';
+    if (sanitizedAllowedAccountIds.length === 0 || !sanitizedAllowedAccountIds.includes(trimmed)) {
+      return '';
+    }
+    return trimmed;
+  }, [currentAccountId, sanitizedAllowedAccountIds]);
 
   // Normaliza lista de canais disponíveis
   const availableChannels = useMemo(() => {
     if (connectedChannels && connectedChannels.length > 0) {
-      return connectedChannels;
+      const authorizedChannels = connectedChannels.filter((ch) => {
+        const chAccId = typeof (ch.account_id || ch.accountId) === 'string'
+          ? String(ch.account_id || ch.accountId).trim()
+          : '';
+        if (!chAccId) return true;
+        if (sanitizedCurrentAccountId) return chAccId === sanitizedCurrentAccountId;
+        return sanitizedAllowedAccountIds.includes(chAccId);
+      });
+      if (authorizedChannels.length > 0) {
+        return authorizedChannels;
+      }
+      return [];
     }
     // Fallback caso não haja canais salvos ainda
     return [
@@ -171,11 +208,18 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
         config: { api_type: 'meta_official', api_name: 'Api Oficial Meta Business' },
       },
     ];
-  }, [connectedChannels]);
+  }, [connectedChannels, sanitizedCurrentAccountId, sanitizedAllowedAccountIds]);
 
-  // Define canal selecionado inicial
+  // Define canal selecionado inicial ou corrige seleção se a lista mudar
   useEffect(() => {
-    if (availableChannels.length > 0 && !selectedChannelId) {
+    if (availableChannels.length === 0) {
+      if (selectedChannelId) setSelectedChannelId('');
+      return;
+    }
+    const stillValid = availableChannels.some(
+      (c) => (c.id || c.name) === selectedChannelId
+    );
+    if (!selectedChannelId || !stillValid) {
       setSelectedChannelId(availableChannels[0].id || availableChannels[0].name || 'default');
     }
   }, [availableChannels, selectedChannelId]);
@@ -186,6 +230,36 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
       (c) => c.id === selectedChannelId || c.name === selectedChannelId
     ) || availableChannels[0];
   }, [availableChannels, selectedChannelId]);
+
+  // Empresa proprietária do canal ativo (sempre UUID autorizado ou vazio)
+  const activeChannelAccountId = useMemo(() => {
+    const rawAccId = activeChannelItem?.account_id || activeChannelItem?.accountId || '';
+    const trimmed = typeof rawAccId === 'string' ? rawAccId.trim() : '';
+    if (trimmed && trimmed !== 'all' && UUID_REGEX_MODAL.test(trimmed)) {
+      if (sanitizedAllowedAccountIds.includes(trimmed)) {
+        return trimmed;
+      }
+      return '';
+    }
+    return sanitizedCurrentAccountId;
+  }, [activeChannelItem, sanitizedAllowedAccountIds, sanitizedCurrentAccountId]);
+
+  // Se o canal selecionado mudar para outra empresa, invalida seleção incompatível de contato
+  useEffect(() => {
+    if (!selectedContact) return;
+    const contactAccountId =
+      typeof selectedContact.accountId === 'string'
+        ? selectedContact.accountId.trim()
+        : typeof selectedContact.account_id === 'string'
+        ? selectedContact.account_id.trim()
+        : '';
+    if (activeChannelAccountId && contactAccountId && contactAccountId !== activeChannelAccountId) {
+      setSelectedContact(null);
+      setSubmitError('O contato selecionado pertence a outra empresa e foi desmarcado para o canal escolhido.');
+    } else if (activeChannelAccountId && !contactAccountId) {
+      setSelectedContact(null);
+    }
+  }, [activeChannelAccountId, selectedContact]);
 
   const isMetaOfficialChannel = useMemo(() => {
     if (!activeChannelItem) return false;
@@ -204,6 +278,25 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
   useEffect(() => {
     if (!isOpen || contactMode !== 'search') return;
 
+    // Sem empresas autorizadas, nunca executa consultas sem filtro
+    if (sanitizedAllowedAccountIds.length === 0) {
+      setSearchedContacts([]);
+      setIsSearchingContacts(false);
+      return;
+    }
+
+    const scopedAccountIds = activeChannelAccountId
+      ? [activeChannelAccountId]
+      : sanitizedCurrentAccountId
+      ? [sanitizedCurrentAccountId]
+      : sanitizedAllowedAccountIds;
+
+    if (scopedAccountIds.length === 0) {
+      setSearchedContacts([]);
+      setIsSearchingContacts(false);
+      return;
+    }
+
     let isMounted = true;
     const query = searchContactTerm.trim().toLowerCase();
 
@@ -211,16 +304,20 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
       setIsSearchingContacts(true);
       const resultsMap = new Map<string, any>();
 
-      // 1. Instantâneo: Contatos das conversas ativas na memória
+      // 1. Instantâneo: Contatos das conversas ativas na memória restritos ao escopo autorizado / canal
       for (const conv of existingConversations) {
+        const convAccId = typeof conv.accountId === 'string' ? conv.accountId.trim() : '';
+        if (!convAccId || !scopedAccountIds.includes(convAccId)) continue;
+
         const c = conv.contact;
         if (!c) continue;
         const matchName = c.name?.toLowerCase().includes(query);
         const matchPhone = c.phone?.toLowerCase().includes(query);
         const matchEmail = c.email?.toLowerCase().includes(query);
         if (!query || matchName || matchPhone || matchEmail) {
-          resultsMap.set(c.id || c.phone || c.name, {
+          resultsMap.set(c.id || `${convAccId}:${c.phone || c.name}`, {
             id: c.id,
+            accountId: convAccId,
             name: c.name,
             phone: c.phone,
             email: c.email,
@@ -233,7 +330,7 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
         }
       }
 
-      // 2. Consulta tabela 'contacts' no Supabase
+      // 2. Consulta tabela 'contacts' no Supabase estritamente filtrada por UUIDs válidos
       if (isSupabaseConfigured) {
         try {
           let contactsQuery = supabase
@@ -241,10 +338,10 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
             .select('id, name, phone, email, avatar_url, created_at, account_id')
             .limit(20);
 
-          if (currentAccountId && currentAccountId !== 'all') {
-            contactsQuery = contactsQuery.eq('account_id', currentAccountId);
-          } else if (allowedAccountIds.length > 0) {
-            contactsQuery = contactsQuery.in('account_id', allowedAccountIds);
+          if (scopedAccountIds.length === 1) {
+            contactsQuery = contactsQuery.eq('account_id', scopedAccountIds[0]);
+          } else {
+            contactsQuery = contactsQuery.in('account_id', scopedAccountIds);
           }
 
           if (query) {
@@ -254,13 +351,19 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
           const { data: dbContacts, error: dbErr } = await contactsQuery;
           if (!dbErr && Array.isArray(dbContacts)) {
             for (const dc of dbContacts) {
+              const dcAccId = typeof dc.account_id === 'string' ? dc.account_id.trim() : '';
+              if (!dcAccId || !scopedAccountIds.includes(dcAccId)) continue;
+
               const existing = resultsMap.get(dc.id);
               if (!existing) {
                 const matchedConv = existingConversations.find(
-                  (cv) => cv.contactId === dc.id || cv.contact?.id === dc.id
+                  (cv) =>
+                    cv.accountId === dcAccId &&
+                    (cv.contactId === dc.id || cv.contact?.id === dc.id)
                 );
                 resultsMap.set(dc.id, {
                   id: dc.id,
+                  accountId: dcAccId,
                   name: dc.name,
                   phone: dc.phone,
                   email: dc.email,
@@ -294,8 +397,9 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
     contactMode,
     searchContactTerm,
     existingConversations,
-    currentAccountId,
-    allowedAccountIds,
+    activeChannelAccountId,
+    sanitizedCurrentAccountId,
+    sanitizedAllowedAccountIds,
   ]);
 
   // Alvo atual de contato (seja selecionado da busca ou digitado manualmente)
@@ -338,7 +442,13 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
       let resolvedLastAt: string | null = currentContactTarget.lastMessageAt || null;
 
       // Se ainda não temos lastMessageAt no objeto em memória, busca na tabela conversations do Supabase
-      if (!resolvedLastAt && isSupabaseConfigured) {
+      const windowAccountFilterIds = activeChannelAccountId
+        ? [activeChannelAccountId]
+        : sanitizedCurrentAccountId
+        ? [sanitizedCurrentAccountId]
+        : sanitizedAllowedAccountIds;
+
+      if (!resolvedLastAt && isSupabaseConfigured && windowAccountFilterIds.length > 0) {
         try {
           let q = supabase
             .from('conversations')
@@ -346,23 +456,39 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
             .order('last_message_at', { ascending: false })
             .limit(1);
 
+          if (windowAccountFilterIds.length === 1) {
+            q = q.eq('account_id', windowAccountFilterIds[0]);
+          } else {
+            q = q.in('account_id', windowAccountFilterIds);
+          }
+
           if (currentContactTarget.id) {
             q = q.eq('contact_id', currentContactTarget.id);
           } else if (currentContactTarget.phone) {
             const cleanPhone = currentContactTarget.phone.replace(/\D/g, '');
-            const { data: cData } = await supabase
+            let cQuery = supabase
               .from('contacts')
               .select('id')
               .ilike('phone', `%${cleanPhone}%`)
               .limit(1);
+            if (windowAccountFilterIds.length === 1) {
+              cQuery = cQuery.eq('account_id', windowAccountFilterIds[0]);
+            } else {
+              cQuery = cQuery.in('account_id', windowAccountFilterIds);
+            }
+            const { data: cData } = await cQuery;
             if (cData && cData[0]) {
               q = q.eq('contact_id', cData[0].id);
+            } else {
+              q = null as any;
             }
           }
 
-          const { data: convData } = await q;
-          if (convData && convData[0]) {
-            resolvedLastAt = convData[0].last_message_at || convData[0].updated_at || null;
+          if (q) {
+            const { data: convData } = await q;
+            if (convData && convData[0]) {
+              resolvedLastAt = convData[0].last_message_at || convData[0].updated_at || null;
+            }
           }
         } catch (e) {
           console.warn('Erro ao verificar janela de 24h no Supabase:', e);
@@ -398,7 +524,14 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
     return () => {
       isMounted = false;
     };
-  }, [isMetaOfficialChannel, currentContactTarget, existingConversations]);
+  }, [
+    isMetaOfficialChannel,
+    currentContactTarget,
+    existingConversations,
+    activeChannelAccountId,
+    sanitizedCurrentAccountId,
+    sanitizedAllowedAccountIds,
+  ]);
 
   // Mensagem calculada do Template com interpolação de variáveis
   const currentTemplate = useMemo(() => {
@@ -427,19 +560,41 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
     setNewEmail('');
     setIsSending(false);
     setSendSuccess(false);
+    setSubmitError(null);
     onClose();
   };
 
   // Enviar Nova Conversa Ativa
   const handleStartConversationSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setSubmitError(null);
+
+    if (sanitizedAllowedAccountIds.length === 0) {
+      setSubmitError('Nenhuma empresa autorizada disponível para iniciar a conversa.');
+      return;
+    }
 
     if (!currentContactTarget || !currentContactTarget.name.trim()) {
       return;
     }
 
-    if (!selectedChannelId) {
+    if (!selectedChannelId || !activeChannelItem) {
+      setSubmitError('Selecione um canal válido para iniciar a conversa.');
       return;
+    }
+
+    if (selectedContact) {
+      const contactAccountId =
+        typeof selectedContact.accountId === 'string'
+          ? selectedContact.accountId.trim()
+          : typeof selectedContact.account_id === 'string'
+          ? selectedContact.account_id.trim()
+          : '';
+      if (activeChannelAccountId && contactAccountId && contactAccountId !== activeChannelAccountId) {
+        setSelectedContact(null);
+        setSubmitError('O contato selecionado pertence a outra empresa. Selecione um contato da empresa do canal.');
+        return;
+      }
     }
 
     const messageToSend =
@@ -453,7 +608,7 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
 
     try {
       if (onStartNewChat) {
-        await onStartNewChat({
+        const result = await onStartNewChat({
           contactId: currentContactTarget.id,
           name: currentContactTarget.name,
           phone: currentContactTarget.phone || undefined,
@@ -469,14 +624,18 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
                 : currentTemplate.name
               : undefined,
         });
+        if (result === '') {
+          throw new Error('Não foi possível validar a empresa ou iniciar a conversa.');
+        }
       }
 
       setSendSuccess(true);
       setTimeout(() => {
         handleModalClose();
       }, 700);
-    } catch (err) {
+    } catch (err: any) {
       console.error('Erro ao iniciar nova conversa:', err);
+      setSubmitError(err?.message || 'Não foi possível iniciar a conversa. Verifique o canal e o contato selecionados.');
       setIsSending(false);
     }
   };
@@ -646,8 +805,11 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
                         ) : (
                           searchedContacts.map((c) => (
                             <div
-                              key={c.id || c.phone || c.name}
-                              onClick={() => setSelectedContact(c)}
+                              key={c.id || `${c.accountId || ''}:${c.phone || c.name}`}
+                              onClick={() => {
+                                setSubmitError(null);
+                                setSelectedContact(c);
+                              }}
                               className={`p-2.5 flex items-center justify-between cursor-pointer transition-colors ${
                                 darkMode ? 'hover:bg-[#202c33]' : 'hover:bg-gray-50'
                               }`}
@@ -987,6 +1149,19 @@ export const NewChatModal: React.FC<NewChatModalProps> = ({
                     darkMode ? 'bg-[#202c33] border-[#222e35] text-[#e9edef]' : 'bg-gray-50 border-gray-300 text-[#111b21]'
                   }`}
                 />
+              </div>
+            )}
+
+            {submitError && (
+              <div
+                className={`p-3 rounded-xl border flex items-start gap-2 text-[11px] ${
+                  darkMode
+                    ? 'bg-red-950/30 border-red-500/40 text-red-300'
+                    : 'bg-red-50 border-red-200 text-red-700'
+                }`}
+              >
+                <AlertTriangle className="w-4 h-4 text-red-500 shrink-0 mt-0.5" />
+                <span>{submitError}</span>
               </div>
             )}
 

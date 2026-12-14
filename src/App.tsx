@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { MessageSquare, Bell, X, ExternalLink, Instagram, Globe, Building2, Loader2, LogOut } from 'lucide-react';
 import { LeftNavRail, NavRailTab } from './components/LeftNavRail';
 import { Sidebar } from './components/Sidebar';
@@ -25,6 +25,8 @@ import { QuickRepliesManagerModal } from './components/QuickRepliesManagerModal'
 import { ChannelType, Tag, ToolsSection } from './types';
 import { INITIAL_TAGS } from './data/mockData';
 import { supabase, isSupabaseConfigured, ensureSupabaseConfig } from './lib/supabase';
+
+const UUID_REGEX_APP = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function AppContent() {
   const {
@@ -295,11 +297,23 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
   const [isAppLocked, setIsAppLocked] = useState(false);
   const [channelsCount, setChannelsCount] = useState<number | null>(null);
   const [connectedChannels, setConnectedChannels] = useState<
-    Array<{ id: string; name: string; type: ChannelType; is_active?: boolean }>
+    Array<{ id: string; account_id?: string; name: string; type: ChannelType; is_active?: boolean; config?: any }>
   >([]);
   const [hasDismissedOnboarding, setHasDismissedOnboarding] = useState(false);
   const [toolsInitialSection, setToolsInitialSection] = useState<ToolsSection>('overview');
   const [toolsSectionTrigger, setToolsSectionTrigger] = useState(0);
+
+  const authorizedAccountIds = useMemo(
+    () =>
+      Array.from(
+        new Set(
+          (availableAccounts || [])
+            .map((a) => (typeof a?.id === 'string' ? a.id.trim() : ''))
+            .filter((id) => Boolean(id) && id !== 'all' && UUID_REGEX_APP.test(id))
+        )
+      ),
+    [availableAccounts]
+  );
 
   const {
     subscriptionStatus,
@@ -326,23 +340,23 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
     try {
       await ensureSupabaseConfig();
 
-      const userAccountIds = (availableAccounts || [])
-        .map((a: any) => a.id)
-        .filter((id: string) => Boolean(id) && id !== 'all');
-
       // 1. Consulta direta ao Supabase
       if (isSupabaseConfigured) {
-        let query = supabase.from('channels').select('id, name, type, is_active, config');
+        let query = supabase.from('channels').select('id, account_id, name, type, is_active, config');
         if (currentAccount.id === 'all') {
-          if (userAccountIds.length > 0) {
-            query = query.in('account_id', userAccountIds);
+          if (authorizedAccountIds.length > 0) {
+            query = query.in('account_id', authorizedAccountIds);
           } else {
             setChannelsCount(0);
             setConnectedChannels([]);
             return;
           }
+        } else if (UUID_REGEX_APP.test(currentAccount.id.trim())) {
+          query = query.eq('account_id', currentAccount.id.trim());
         } else {
-          query = query.eq('account_id', currentAccount.id);
+          setChannelsCount(0);
+          setConnectedChannels([]);
+          return;
         }
 
         const { data, error } = await query;
@@ -356,8 +370,8 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
       // 2. Fallback para rota backend
       const queryParams = new URLSearchParams();
       queryParams.set('account_id', currentAccount.id);
-      if (userAccountIds.length > 0) {
-        queryParams.set('account_ids', userAccountIds.join(','));
+      if (authorizedAccountIds.length > 0) {
+        queryParams.set('account_ids', authorizedAccountIds.join(','));
       }
 
       const res = await fetch(`/api/channels?${queryParams.toString()}`);
@@ -940,6 +954,7 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
               onEnsureQuickRepliesFresh={ensureQuickRepliesFresh}
               onRetryQuickReplies={(accountId) => void refreshAccountQuickReplies(accountId)}
               onOpenQuickRepliesManager={openQuickRepliesManager}
+              connectedChannels={connectedChannels}
             />
           )}
         </div>
@@ -955,6 +970,9 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
           >
             <RightPanel
               contact={selectedConversation.contact}
+              channelId={selectedConversation.channelId}
+              channelName={selectedConversation.channelName}
+              connectedChannels={connectedChannels}
               onClose={() => setIsRightPanelOpen(false)}
               onUpdateAIStatus={(aiStatus) =>
                 updateConversationStatus(selectedConversation.id, aiStatus === 'active' ? 'ai' : 'human')
@@ -997,7 +1015,7 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
         connectedChannels={connectedChannels}
         existingConversations={conversations}
         currentAccountId={currentAccount?.id}
-        allowedAccountIds={(availableAccounts || []).map((a) => a.id).filter(Boolean)}
+        allowedAccountIds={authorizedAccountIds}
         darkMode={darkMode}
       />
 

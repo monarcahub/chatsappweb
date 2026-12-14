@@ -106,7 +106,7 @@ const CONVERSATION_SELECT_QUERY = `
           unread_count,
           last_message_text,
           last_message_at,
-          contacts (
+          contacts:contacts!conversations_contact_id_fkey (
             id,
             name,
             phone,
@@ -115,7 +115,7 @@ const CONVERSATION_SELECT_QUERY = `
             avatar_url,
             created_at
           ),
-          channels (
+          channels:channels!conversations_channel_id_fkey (
             id,
             name,
             type
@@ -227,6 +227,7 @@ const areConversationsListsEqual = (prevList: Conversation[], nextList: Conversa
       a.accountId !== b.accountId ||
       a.contactId !== b.contactId ||
       a.channelId !== b.channelId ||
+      a.channelName !== b.channelName ||
       a.status !== b.status ||
       a.crmStage !== b.crmStage ||
       a.notes !== b.notes ||
@@ -252,6 +253,7 @@ const areConversationsListsEqual = (prevList: Conversation[], nextList: Conversa
       a.contact?.avatarUrl !== b.contact?.avatarUrl ||
       a.contact?.channel !== b.contact?.channel ||
       a.contact?.channelId !== b.contact?.channelId ||
+      a.contact?.channelName !== b.contact?.channelName ||
       Boolean(a.contact?.coexistenceEnabled) !== Boolean(b.contact?.coexistenceEnabled) ||
       a.contact?.aiStatus !== b.contact?.aiStatus ||
       a.contact?.crm?.dealStage !== b.contact?.crm?.dealStage ||
@@ -361,6 +363,19 @@ export function useSupabaseChat(
   const msgSyncInFlightRef = useRef<Map<string, Promise<void>>>(new Map());
   const msgSyncPendingRef = useRef<Set<string>>(new Set());
   const singleConvFetchInFlightRef = useRef<Map<string, Promise<void>>>(new Map());
+  const resolvedConvAccountRef = useRef<
+    Map<
+      string,
+      {
+        accountId: string;
+        epoch: number;
+        contactName?: string;
+        contactPhone?: string;
+        channelId?: string;
+      }
+    >
+  >(new Map());
+  const channelsMapRef = useRef<Map<string, { id: string; name?: string; type?: string }>>(new Map());
 
   // Sequenciador monotônico e rastreio de consultas ativas para evitar que snapshots antigos sobrescrevam eventos/exclusões
   const mutationSeqRef = useRef<number>(0);
@@ -483,6 +498,8 @@ export function useSupabaseChat(
     msgSyncPendingRef.current.clear();
     msgSyncInFlightRef.current.clear();
     singleConvFetchInFlightRef.current.clear();
+    resolvedConvAccountRef.current.clear();
+    channelsMapRef.current.clear();
     activeQuerySeqsRef.current.clear();
     recentMsgEventsRef.current.clear();
     recentConvMutationsRef.current.clear();
@@ -508,6 +525,39 @@ export function useSupabaseChat(
 
   const messagesRef = useRef<Record<string, Message[]>>(messages);
   messagesRef.current = messages;
+
+  // Valida se um account_id é real, UUID válido (no Supabase), diferente de 'all' e autorizado no contexto atual
+  const isAuthorizedRealAccountId = useCallback(
+    (
+      candidateAccountId?: string | null,
+      scopedCurrentAccountId: string = currentAccountId,
+      scopedAllowedIds: string[] = allowedAccountIdsRef.current
+    ): candidateAccountId is string => {
+      if (typeof candidateAccountId !== 'string') return false;
+      const trimmed = candidateAccountId.trim();
+      if (!trimmed || trimmed === 'all') return false;
+      if (isSupabaseConfigured && !UUID_REGEX.test(trimmed)) return false;
+
+      if (!scopedCurrentAccountId || scopedCurrentAccountId === '') {
+        return false;
+      }
+
+      const validAllowed = isSupabaseConfigured
+        ? scopedAllowedIds.filter((id) => Boolean(id) && id !== 'all' && UUID_REGEX.test(id))
+        : scopedAllowedIds.filter((id) => Boolean(id) && id !== 'all');
+
+      if (!validAllowed.includes(trimmed)) {
+        return false;
+      }
+
+      if (scopedCurrentAccountId !== 'all') {
+        return trimmed === scopedCurrentAccountId.trim();
+      }
+
+      return true;
+    },
+    [currentAccountId]
+  );
 
   // Validação client-side complementar às políticas RLS e aos filtros Realtime
   const isRecordAccountAuthorized = useCallback(
@@ -825,10 +875,15 @@ export function useSupabaseChat(
       const contact = row.contacts || {};
       const chFromJoin = row.channels || {};
       const chFromMap = fallbackChannel || {};
-      const channel = chFromJoin && chFromJoin.type ? chFromJoin : chFromMap;
+      const channel = {
+        id: chFromJoin?.id || chFromMap?.id || row.channel_id,
+        name: chFromJoin?.name || chFromMap?.name || '',
+        type: chFromJoin?.type || chFromMap?.type || '',
+      };
 
       const rawType = String(channel?.type || '').toLowerCase().trim();
       const rawName = String(channel?.name || '').toLowerCase().trim();
+      const resolvedChannelName = String(channel?.name || '').trim() || undefined;
 
       let channelType: ChannelType = 'whatsapp';
       if (rawType.includes('telegram') || rawName.includes('telegram')) {
@@ -1029,6 +1084,7 @@ export function useSupabaseChat(
         accountId: row.account_id,
         contactId: contact.id,
         channelId: channel.id || row.channel_id,
+        channelName: resolvedChannelName,
         status: resolvedStatus,
         crmStage: resolvedCrmStage,
         notes: resolvedNotes,
@@ -1043,7 +1099,8 @@ export function useSupabaseChat(
             contact.avatar_url ||
             'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=150',
           channel: channelType,
-          channelId: channel.name || channel.id || 'whatsapp_principal',
+          channelId: channel.id || row.channel_id || channel.name || 'whatsapp_principal',
+          channelName: resolvedChannelName,
           coexistenceEnabled: true,
           aiStatus: resolvedStatus === 'ai' ? 'active' : 'inactive',
           crm: {
@@ -1191,6 +1248,7 @@ export function useSupabaseChat(
             if (allChannels) {
               for (const ch of allChannels) {
                 channelsMap.set(ch.id, ch);
+                channelsMapRef.current.set(ch.id, ch);
               }
             }
           } catch (err) {
@@ -1348,8 +1406,23 @@ export function useSupabaseChat(
             return;
           }
 
-          let fallbackChannel: any = null;
-          if (row.channel_id && !(row.channels as any)?.type) {
+          const cachedChannel = row.channel_id
+            ? channelsMapRef.current.get(row.channel_id) || null
+            : null;
+          let fallbackChannel: any = cachedChannel;
+          const joinChannel = row.channels as any;
+          if (joinChannel?.id && (joinChannel?.name || joinChannel?.type)) {
+            channelsMapRef.current.set(joinChannel.id, {
+              id: joinChannel.id,
+              name: joinChannel.name || cachedChannel?.name,
+              type: joinChannel.type || cachedChannel?.type,
+            });
+          }
+          if (
+            row.channel_id &&
+            (!joinChannel?.type || !joinChannel?.name) &&
+            (!cachedChannel?.type || !cachedChannel?.name)
+          ) {
             let chQuery = supabase
               .from('channels')
               .select('id, name, type')
@@ -1361,7 +1434,10 @@ export function useSupabaseChat(
             }
             const { data: chData } = await chQuery.maybeSingle();
             if (expectedEpoch !== accountEpochRef.current) return;
-            fallbackChannel = chData || null;
+            if (chData) {
+              fallbackChannel = chData;
+              channelsMapRef.current.set(chData.id, chData);
+            }
           }
 
           let latestMsg =
@@ -1565,7 +1641,10 @@ export function useSupabaseChat(
     // nem devem ser considerados mecanismo de isolamento entre empresas: o isolamento obrigatório vem do RLS no banco,
     // e o listener DELETE local atua apenas como atalho visual para registros já autorizados em memória,
     // mantendo a sincronização periódica (60s/10s) como fallback autoritativo.
-    const buildPgFilter = (event: 'INSERT' | 'UPDATE', table: 'conversations' | 'messages') =>
+    const buildPgFilter = (
+      event: 'INSERT' | 'UPDATE',
+      table: 'conversations' | 'messages' | 'channels'
+    ) =>
       scopedFilter
         ? { event, schema: 'public' as const, table, filter: scopedFilter }
         : { event, schema: 'public' as const, table };
@@ -2320,6 +2399,63 @@ export function useSupabaseChat(
           }
         }
       )
+      .on(
+        'postgres_changes',
+        buildPgFilter('INSERT', 'channels'),
+        (payload) => {
+          if (isDisposed || myEpoch !== accountEpochRef.current) return;
+          const ch = payload.new as any;
+          if (!ch?.id || !isRecordAccountAuthorized(ch.account_id)) return;
+          channelsMapRef.current.set(ch.id, { id: ch.id, name: ch.name, type: ch.type });
+          const nextName = typeof ch.name === 'string' && ch.name.trim() ? ch.name.trim() : undefined;
+          if (!nextName) return;
+          setConversations((prev) => {
+            let changed = false;
+            const next = prev.map((c) => {
+              if (c.channelId !== ch.id && c.contact?.channelId !== ch.id) return c;
+              if (c.channelName === nextName && c.contact?.channelName === nextName) return c;
+              changed = true;
+              return {
+                ...c,
+                channelName: nextName,
+                contact: {
+                  ...c.contact,
+                  channelName: nextName,
+                },
+              };
+            });
+            return changed ? next : prev;
+          });
+        }
+      )
+      .on(
+        'postgres_changes',
+        buildPgFilter('UPDATE', 'channels'),
+        (payload) => {
+          if (isDisposed || myEpoch !== accountEpochRef.current) return;
+          const ch = payload.new as any;
+          if (!ch?.id || !isRecordAccountAuthorized(ch.account_id)) return;
+          channelsMapRef.current.set(ch.id, { id: ch.id, name: ch.name, type: ch.type });
+          const nextName = typeof ch.name === 'string' && ch.name.trim() ? ch.name.trim() : undefined;
+          setConversations((prev) => {
+            let changed = false;
+            const next = prev.map((c) => {
+              if (c.channelId !== ch.id && c.contact?.channelId !== ch.id) return c;
+              if (c.channelName === nextName && c.contact?.channelName === nextName) return c;
+              changed = true;
+              return {
+                ...c,
+                channelName: nextName,
+                contact: {
+                  ...c.contact,
+                  channelName: nextName,
+                },
+              };
+            });
+            return changed ? next : prev;
+          });
+        }
+      )
       .subscribe((status) => {
         if (isDisposed || myEpoch !== accountEpochRef.current) return;
 
@@ -2438,7 +2574,9 @@ export function useSupabaseChat(
       let msgContent = contentOrType || '';
       let msgType = contentType || 'text';
 
-      const existsInConvs = conversationsRef.current.some((c) => c.id === convId);
+      const existsInConvs =
+        conversationsRef.current.some((c) => c.id === convId) ||
+        resolvedConvAccountRef.current.has(convId);
       if (!existsInConvs && selectedIdRef.current && (!contentOrType || contentOrType === 'text' || contentOrType === 'audio' || contentOrType === 'image' || contentOrType === 'document')) {
         // Chamado com (text, contentType, mediaUrl)
         msgContent = targetConversationIdOrText;
@@ -2452,7 +2590,23 @@ export function useSupabaseChat(
         msgContent = msgType === 'image' ? 'Foto' : msgType === 'audio' ? 'Áudio' : msgType === 'document' ? 'Documento' : 'Arquivo';
       }
 
-      if (!msgContent && !mediaUrl) return;
+      if (!convId || (!msgContent && !mediaUrl)) return;
+
+      const myEpoch = accountEpochRef.current;
+      const myAccountId = currentAccountId;
+      const myAllowedIds = isSupabaseConfigured
+        ? allowedAccountIdsRef.current.filter((id) => Boolean(id) && id !== 'all' && UUID_REGEX.test(id))
+        : allowedAccountIdsRef.current.filter((id) => Boolean(id) && id !== 'all');
+
+      if (!myAccountId || myAllowedIds.length === 0) {
+        console.warn('[sendMessage] Operação bloqueada: nenhuma empresa autorizada no contexto atual.');
+        return;
+      }
+
+      if (myAccountId !== 'all' && !isAuthorizedRealAccountId(myAccountId, myAccountId, myAllowedIds)) {
+        console.warn('[sendMessage] Operação bloqueada: empresa selecionada inválida ou não autorizada.');
+        return;
+      }
 
       const now = new Date();
       const nowIso = now.toISOString();
@@ -2465,36 +2619,99 @@ export function useSupabaseChat(
           : '00000000-0000-4000-8000-' + Date.now().toString(16).padStart(12, '0');
 
       const currentConv = conversationsRef.current.find((c) => c.id === convId);
+      const cachedConvMeta = resolvedConvAccountRef.current.get(convId);
+      const validCachedMeta = cachedConvMeta && cachedConvMeta.epoch === myEpoch ? cachedConvMeta : undefined;
       const targetContact = currentConv?.contact;
-      let contactName = targetContact?.name || 'Cliente';
-      let contactPhone = targetContact?.phone || '';
-      let channelId = currentConv?.channelId || targetContact?.channelId || '';
+      let contactName = targetContact?.name || validCachedMeta?.contactName || 'Cliente';
+      let contactPhone = targetContact?.phone || validCachedMeta?.contactPhone || '';
+      let channelId = currentConv?.channelId || targetContact?.channelId || validCachedMeta?.channelId || '';
+      let contactIdForPayload = targetContact?.id || currentConv?.contactId || '';
 
-      // Se por ventura o contato ainda não tiver telefone ou channelId no estado em memória, busca na tabela conversations/contacts do Supabase
-      if ((!contactPhone || !channelId) && isSupabaseConfigured && convId) {
+      let resolvedAccountId =
+        (typeof currentConv?.accountId === 'string' ? currentConv.accountId.trim() : '') ||
+        (typeof (currentConv as any)?.account_id === 'string' ? (currentConv as any).account_id.trim() : '') ||
+        validCachedMeta?.accountId ||
+        '';
+      if (resolvedAccountId === 'all') {
+        resolvedAccountId = '';
+      }
+
+      if (resolvedAccountId && !isAuthorizedRealAccountId(resolvedAccountId, myAccountId, myAllowedIds)) {
+        console.warn('[sendMessage] Operação bloqueada: conversa pertence a empresa inválida ou não autorizada.');
+        return;
+      }
+
+      // Resolve account_id real e dados faltantes (telefone/channelId) a partir da conversa no Supabase
+      if (isSupabaseConfigured && convId && UUID_REGEX.test(convId) && (!resolvedAccountId || !contactPhone || !channelId)) {
         try {
-          const { data: convRow } = await supabase
+          let convQuery = supabase
             .from('conversations')
-            .select('contact_id, channel_id, contacts(name, phone, whatsapp_phone)')
-            .eq('id', convId)
-            .maybeSingle();
+            .select('contact_id, channel_id, account_id, contacts:contacts!conversations_contact_id_fkey(name, phone)')
+            .eq('id', convId);
 
-          if (convRow) {
+          if (myAccountId !== 'all') {
+            convQuery = convQuery.eq('account_id', myAccountId);
+          } else {
+            convQuery = convQuery.in('account_id', myAllowedIds);
+          }
+
+          const { data: convRow, error: convErr } = await convQuery.maybeSingle();
+
+          if (myEpoch !== accountEpochRef.current) {
+            return;
+          }
+
+          if (convErr) {
+            console.warn('[sendMessage] Erro ao resolver empresa/contato da conversa:', convErr.message);
+          } else if (convRow) {
+            const dbAccountId = typeof convRow.account_id === 'string' ? convRow.account_id.trim() : '';
+            if (dbAccountId) {
+              if (resolvedAccountId && resolvedAccountId !== dbAccountId) {
+                console.warn('[sendMessage] Divergência de empresa entre memória e banco. Operação abortada.');
+                return;
+              }
+              resolvedAccountId = dbAccountId;
+            }
+            if (convRow.contact_id && !contactIdForPayload) {
+              contactIdForPayload = convRow.contact_id;
+            }
             if (convRow.channel_id && !channelId) {
               channelId = convRow.channel_id;
             }
             if (convRow.contacts) {
               const c = convRow.contacts as any;
-              contactPhone = c.phone || c.whatsapp_phone || contactPhone;
+              contactPhone = c.phone || contactPhone;
               if (c.name && contactName === 'Cliente') {
                 contactName = c.name;
               }
             }
           }
         } catch {
-          // ignora falha silenciosa de enriquecimento
+          if (myEpoch !== accountEpochRef.current) {
+            return;
+          }
         }
       }
+
+      if (myEpoch !== accountEpochRef.current) {
+        return;
+      }
+
+      if (!isAuthorizedRealAccountId(resolvedAccountId, myAccountId, myAllowedIds)) {
+        console.warn('[sendMessage] Operação abortada: empresa proprietária da conversa não pôde ser validada.', {
+          convId,
+          myAccountId,
+        });
+        return;
+      }
+
+      resolvedConvAccountRef.current.set(convId, {
+        accountId: resolvedAccountId,
+        epoch: myEpoch,
+        contactName,
+        contactPhone,
+        channelId,
+      });
 
       // Nome do operador/atendente: puxa do perfil exibido ao clicar no avatar
       const senderName = currentUser?.name || currentUser?.commercialName || 'Atendente Humano';
@@ -2502,7 +2719,7 @@ export function useSupabaseChat(
 
       const newMsg: Message = {
         id: messageUuid,
-        accountId: currentAccountId,
+        accountId: resolvedAccountId,
         conversationId: convId,
         senderType: 'agent',
         senderName: currentUser?.name ? `${currentUser.name} (Atendente)` : 'Você (Atendente)',
@@ -2548,6 +2765,7 @@ export function useSupabaseChat(
         const sysContent = `${senderName} assumiu o atendimento e pausou a IA`;
         const sysMsg: Message = {
           id: sysUuid,
+          accountId: resolvedAccountId,
           conversationId: convId,
           content: sysContent,
           senderType: 'system',
@@ -2579,7 +2797,7 @@ export function useSupabaseChat(
             .from('messages')
             .insert({
               id: sysUuid,
-              account_id: currentAccountId || (convBeforeSend as any)?.account_id || null,
+              account_id: resolvedAccountId,
               conversation_id: convId,
               sender_type: 'system',
               sender_name: senderName,
@@ -2639,7 +2857,7 @@ export function useSupabaseChat(
           webhookUrl: OUTGOING_WEBHOOK_URL,
           conversation_id: convId,
           channel_id: channelId,
-          contact_id: targetContact?.id,
+          contact_id: contactIdForPayload || undefined,
           contact_name: contactName,
           contact_phone: contactPhone,
           content: msgContent,
@@ -2654,7 +2872,7 @@ export function useSupabaseChat(
           content_type: msgType,
           sender_type: 'agent',
           sender_name: senderName,
-          account_id: currentAccountId,
+          account_id: resolvedAccountId,
           message_id: messageUuid,
           timestamp: nowIso,
         };
@@ -2688,7 +2906,7 @@ export function useSupabaseChat(
             resolvedWamid = webhookData.meta_message_id;
           }
 
-          if (resolvedWamid) {
+          if (resolvedWamid && myEpoch === accountEpochRef.current) {
             // Atualiza status e wamid da mensagem
             setMessages((prev) => {
               const list = prev[convId] || [];
@@ -2721,7 +2939,7 @@ export function useSupabaseChat(
         try {
           const insertPayload: any = {
             id: messageUuid,
-            account_id: currentAccountId,
+            account_id: resolvedAccountId,
             conversation_id: convId,
             sender_type: 'agent',
             sender_name: senderName,
@@ -2753,13 +2971,14 @@ export function useSupabaseChat(
               last_message_at: nowIso,
               updated_at: nowIso,
             })
-            .eq('id', convId);
+            .eq('id', convId)
+            .eq('account_id', resolvedAccountId);
         } catch (err) {
           console.error('Erro ao gravar mensagem no Supabase:', err);
         }
       }
     },
-    [currentAccountId, currentUser]
+    [currentAccountId, currentUser, isAuthorizedRealAccountId, markConversationMutated]
   );
 
   // Mudar Status da Conversa: 'ai' | 'human' | 'closed' (Human Takeover)
@@ -3700,33 +3919,149 @@ export function useSupabaseChat(
       isTemplate?: boolean;
       templateName?: string;
     }): Promise<string> => {
+      const myEpoch = accountEpochRef.current;
+      const myAccountId = currentAccountId;
+      const myAllowedIds = isSupabaseConfigured
+        ? allowedAccountIdsRef.current.filter((id) => Boolean(id) && id !== 'all' && UUID_REGEX.test(id))
+        : allowedAccountIdsRef.current.filter((id) => Boolean(id) && id !== 'all');
+
+      if (!myAccountId || myAllowedIds.length === 0) {
+        throw new Error('Nenhuma empresa autorizada disponível para iniciar a conversa.');
+      }
+
+      if (myAccountId !== 'all' && !isAuthorizedRealAccountId(myAccountId, myAccountId, myAllowedIds)) {
+        throw new Error('Empresa selecionada inválida ou sem permissão.');
+      }
+
+      const normalizedChannelId = (params.channelId || '').trim();
+      if (!normalizedChannelId || (isSupabaseConfigured && !UUID_REGEX.test(normalizedChannelId))) {
+        throw new Error('Canal selecionado inválido. Selecione um canal conectado válido.');
+      }
+
       const now = new Date();
       const nowIso = now.toISOString();
       const timeStr = formatSaoPauloTime(now);
 
-      const targetAccountId =
-        currentAccountId !== 'all' ? currentAccountId : allowedAccountIds[0] || '';
+      // Resolve a empresa proprietária exclusivamente a partir do canal selecionado (nunca via allowedAccountIds[0])
+      let targetAccountId = '';
+      let resolvedChannelName: string | undefined;
+      if (isSupabaseConfigured) {
+        let channelQuery = supabase
+          .from('channels')
+          .select('id, account_id, name, type, is_active')
+          .eq('id', normalizedChannelId);
 
-      let contactId = params.contactId;
+        if (myAccountId !== 'all') {
+          channelQuery = channelQuery.eq('account_id', myAccountId);
+        } else {
+          channelQuery = channelQuery.in('account_id', myAllowedIds);
+        }
+
+        const { data: channelRow, error: channelErr } = await channelQuery.maybeSingle();
+
+        if (myEpoch !== accountEpochRef.current) {
+          throw new Error('O contexto da empresa foi alterado durante o envio. Tente novamente.');
+        }
+
+        if (channelErr) {
+          throw new Error(`Não foi possível validar o canal selecionado: ${channelErr.message}`);
+        }
+
+        if (!channelRow) {
+          throw new Error('Canal não encontrado ou não pertence a uma empresa autorizada.');
+        }
+
+        const resolvedFromChannel =
+          typeof channelRow.account_id === 'string' ? channelRow.account_id.trim() : '';
+
+        if (!isAuthorizedRealAccountId(resolvedFromChannel, myAccountId, myAllowedIds)) {
+          throw new Error('O canal selecionado não pertence a uma empresa válida e autorizada.');
+        }
+
+        targetAccountId = resolvedFromChannel;
+        resolvedChannelName =
+          typeof channelRow.name === 'string' && channelRow.name.trim()
+            ? channelRow.name.trim()
+            : undefined;
+        channelsMapRef.current.set(normalizedChannelId, {
+          id: normalizedChannelId,
+          name: resolvedChannelName,
+          type: channelRow.type || params.channelType,
+        });
+      } else {
+        if (myAccountId !== 'all') {
+          targetAccountId = myAccountId;
+        } else {
+          const channelConv = conversationsRef.current.find(
+            (c) =>
+              c.channelId === normalizedChannelId &&
+              isAuthorizedRealAccountId(c.accountId, myAccountId, myAllowedIds)
+          );
+          if (!channelConv) {
+            throw new Error('Não foi possível determinar a empresa proprietária do canal no modo consolidado.');
+          }
+          targetAccountId = channelConv.accountId;
+        }
+      }
+
+      let contactId = params.contactId?.trim() || undefined;
       let contactObj: any = null;
 
       if (isSupabaseConfigured) {
-        try {
-          if (contactId) {
-            const { data } = await supabase.from('contacts').select('*').eq('id', contactId).maybeSingle();
-            contactObj = data;
-          } else if (params.phone) {
-            // Buscar por telefone no Supabase
-            const cleanPhone = params.phone.replace(/\D/g, '');
-            let q = supabase.from('contacts').select('*');
-            if (targetAccountId) {
-              q = q.eq('account_id', targetAccountId);
+        if (contactId) {
+          if (!UUID_REGEX.test(contactId)) {
+            throw new Error('Identificador do contato selecionado é inválido.');
+          }
+
+          const { data: existingContactRow, error: contactLookupErr } = await supabase
+            .from('contacts')
+            .select('id, account_id, name, phone, email, avatar_url')
+            .eq('id', contactId)
+            .maybeSingle();
+
+          if (myEpoch !== accountEpochRef.current) {
+            throw new Error('O contexto da empresa foi alterado durante o envio. Tente novamente.');
+          }
+
+          if (contactLookupErr) {
+            throw new Error(`Erro ao validar o contato selecionado: ${contactLookupErr.message}`);
+          }
+
+          if (!existingContactRow) {
+            throw new Error('Contato selecionado não encontrado.');
+          }
+
+          if (existingContactRow.account_id !== targetAccountId) {
+            throw new Error(
+              'O contato selecionado pertence a outra empresa e não pode ser utilizado com este canal.'
+            );
+          }
+
+          contactObj = existingContactRow;
+          contactId = existingContactRow.id;
+        } else if (params.phone) {
+          const cleanPhone = params.phone.replace(/\D/g, '');
+          if (cleanPhone) {
+            const { data: scopedContacts, error: phoneSearchErr } = await supabase
+              .from('contacts')
+              .select('id, account_id, name, phone, email, avatar_url')
+              .eq('account_id', targetAccountId);
+
+            if (myEpoch !== accountEpochRef.current) {
+              throw new Error('O contexto da empresa foi alterado durante o envio. Tente novamente.');
             }
-            const { data } = await q;
-            if (data && data.length > 0) {
-              const matched = data.find((c: any) => {
-                const cClean = (c.phone || c.whatsapp_phone || '').replace(/\D/g, '');
-                return cClean && (cClean === cleanPhone || cClean.endsWith(cleanPhone) || cleanPhone.endsWith(cClean));
+
+            if (phoneSearchErr) {
+              throw new Error(`Erro ao buscar contato por telefone: ${phoneSearchErr.message}`);
+            }
+
+            if (scopedContacts && scopedContacts.length > 0) {
+              const matched = scopedContacts.find((c: any) => {
+                const cClean = (c.phone || '').replace(/\D/g, '');
+                return (
+                  cClean &&
+                  (cClean === cleanPhone || cClean.endsWith(cleanPhone) || cleanPhone.endsWith(cClean))
+                );
               });
               if (matched) {
                 contactObj = matched;
@@ -3734,104 +4069,161 @@ export function useSupabaseChat(
               }
             }
           }
+        }
 
-          // Se ainda não existe contato, insere no Supabase
-          if (!contactId) {
-            const newContactPayload: any = {
-              name: params.name,
-              phone: params.phone || null,
-              email: params.email || null,
-              avatar_url: `https://ui-avatars.com/api/?name=${encodeURIComponent(params.name)}&background=00a884&color=fff`,
-              created_at: nowIso,
-            };
-            if (targetAccountId) {
-              newContactPayload.account_id = targetAccountId;
-            }
-            const { data: insertedContact, error: insErr } = await supabase
-              .from('contacts')
-              .insert(newContactPayload)
-              .select('*')
-              .maybeSingle();
+        if (!contactId) {
+          const newContactPayload = {
+            account_id: targetAccountId,
+            name: params.name,
+            phone: params.phone || null,
+            email: params.email || null,
+            avatar_url: `https://ui-avatars.com/api/?name=${encodeURIComponent(params.name)}&background=00a884&color=fff`,
+            created_at: nowIso,
+          };
 
-            if (insertedContact) {
-              contactObj = insertedContact;
-              contactId = insertedContact.id;
-            } else if (insErr) {
-              console.warn('Erro ao inserir novo contato no Supabase:', insErr.message);
-            }
+          const { data: insertedContact, error: insErr } = await supabase
+            .from('contacts')
+            .insert(newContactPayload)
+            .select('id, account_id, name, phone, email, avatar_url')
+            .maybeSingle();
+
+          if (myEpoch !== accountEpochRef.current) {
+            throw new Error('O contexto da empresa foi alterado durante o envio. Tente novamente.');
           }
-        } catch (e) {
-          console.warn('Erro ao verificar/salvar contato:', e);
+
+          if (insErr || !insertedContact) {
+            throw new Error(
+              `Não foi possível criar o contato na empresa do canal: ${insErr?.message || 'falha inesperada'}`
+            );
+          }
+
+          contactObj = insertedContact;
+          contactId = insertedContact.id;
+        }
+      } else if (contactId) {
+        const mismatchedConv = conversationsRef.current.find(
+          (c) => (c.contactId === contactId || c.contact?.id === contactId) && c.accountId !== targetAccountId
+        );
+        if (mismatchedConv) {
+          throw new Error(
+            'O contato selecionado pertence a outra empresa e não pode ser utilizado com este canal.'
+          );
         }
       }
 
-      // Procura se já existe uma conversa localmente ou no banco para este contato e canal
-      let targetConv = conversationsRef.current.find((c) => {
+      // Procura se já existe uma conversa localmente ou no banco para este contato, canal e empresa
+      const targetConv = conversationsRef.current.find((c) => {
+        if (c.accountId !== targetAccountId) return false;
+        if (c.channelId !== normalizedChannelId) return false;
         const matchContact = contactId
           ? c.contactId === contactId || c.contact?.id === contactId
           : c.contact?.name.toLowerCase() === params.name.toLowerCase() ||
-            (params.phone && c.contact?.phone && c.contact.phone.replace(/\D/g, '') === params.phone.replace(/\D/g, ''));
-        const matchChannel = c.channelId === params.channelId || c.contact?.channel === params.channelType;
-        return matchContact && matchChannel;
+            (params.phone &&
+              c.contact?.phone &&
+              c.contact.phone.replace(/\D/g, '') === params.phone.replace(/\D/g, ''));
+        return Boolean(matchContact);
       });
 
       let convId = targetConv?.id;
 
       if (!convId && isSupabaseConfigured) {
-        try {
-          if (contactId) {
-            const { data: existingDbConv } = await supabase
+        if (contactId) {
+          const { data: existingDbConv, error: existingConvErr } = await supabase
+            .from('conversations')
+            .select('id, account_id')
+            .eq('account_id', targetAccountId)
+            .eq('contact_id', contactId)
+            .eq('channel_id', normalizedChannelId)
+            .maybeSingle();
+
+          if (myEpoch !== accountEpochRef.current) {
+            throw new Error('O contexto da empresa foi alterado durante o envio. Tente novamente.');
+          }
+
+          if (existingConvErr) {
+            throw new Error(`Erro ao verificar conversa existente: ${existingConvErr.message}`);
+          }
+
+          if (existingDbConv) {
+            convId = existingDbConv.id;
+          }
+        }
+
+        if (!convId) {
+          const newConvUuid =
+            typeof crypto !== 'undefined' && crypto.randomUUID
+              ? crypto.randomUUID()
+              : '00000000-0000-4000-8000-' + Date.now().toString(16).padStart(12, '0');
+
+          const convPayload = {
+            id: newConvUuid,
+            account_id: targetAccountId,
+            contact_id: contactId || null,
+            channel_id: normalizedChannelId,
+            status: 'human',
+            crm_stage: 'novo_lead',
+            unread_count: 0,
+            last_message_text: params.messageText,
+            last_message_at: nowIso,
+          };
+
+          const { data: createdConv, error: createConvErr } = await supabase
+            .from('conversations')
+            .insert(convPayload)
+            .select('id, account_id')
+            .maybeSingle();
+
+          if (myEpoch !== accountEpochRef.current) {
+            throw new Error('O contexto da empresa foi alterado durante o envio. Tente novamente.');
+          }
+
+          if (createdConv) {
+            convId = createdConv.id;
+          } else if (createConvErr?.code === '23505' && contactId) {
+            const { data: raceConv, error: raceErr } = await supabase
               .from('conversations')
-              .select('id')
+              .select('id, account_id')
+              .eq('account_id', targetAccountId)
               .eq('contact_id', contactId)
-              .eq('channel_id', params.channelId)
+              .eq('channel_id', normalizedChannelId)
               .maybeSingle();
 
-            if (existingDbConv) {
-              convId = existingDbConv.id;
+            if (myEpoch !== accountEpochRef.current) {
+              throw new Error('O contexto da empresa foi alterado durante o envio. Tente novamente.');
             }
+
+            if (raceErr || !raceConv) {
+              throw new Error(`Erro ao recuperar conversa existente: ${raceErr?.message || 'conflito'}`);
+            }
+
+            convId = raceConv.id;
+          } else if (createConvErr) {
+            throw new Error(`Não foi possível criar a conversa: ${createConvErr.message}`);
+          } else {
+            convId = newConvUuid;
           }
-
-          if (!convId) {
-            const newConvUuid =
-              typeof crypto !== 'undefined' && crypto.randomUUID
-                ? crypto.randomUUID()
-                : '00000000-0000-4000-8000-' + Date.now().toString(16).padStart(12, '0');
-
-            const convPayload: any = {
-              id: newConvUuid,
-              contact_id: contactId || null,
-              channel_id: params.channelId,
-              status: 'human',
-              crm_stage: 'novo_lead',
-              unread_count: 0,
-              last_message_text: params.messageText,
-              last_message_at: nowIso,
-            };
-            if (targetAccountId) {
-              convPayload.account_id = targetAccountId;
-            }
-
-            const { data: createdConv, error: createConvErr } = await supabase
-              .from('conversations')
-              .insert(convPayload)
-              .select('*')
-              .maybeSingle();
-
-            if (createdConv) {
-              convId = createdConv.id;
-            } else if (!createConvErr) {
-              convId = newConvUuid;
-            }
-          }
-        } catch (e) {
-          console.warn('Erro ao criar conversa no banco:', e);
         }
       }
 
       if (!convId) {
+        if (isSupabaseConfigured) {
+          throw new Error('Não foi possível criar ou localizar a conversa.');
+        }
         convId = `conv-new-${Date.now()}`;
       }
+
+      if (myEpoch !== accountEpochRef.current) {
+        throw new Error('O contexto da empresa foi alterado durante o envio. Tente novamente.');
+      }
+
+      // Registra de forma síncrona o account_id da conversa para o envio imediato abaixo
+      resolvedConvAccountRef.current.set(convId, {
+        accountId: targetAccountId,
+        epoch: myEpoch,
+        contactName: params.name,
+        contactPhone: params.phone || contactObj?.phone || '',
+        channelId: normalizedChannelId,
+      });
 
       // Adiciona ao estado local se ainda não existir
       const resolvedContactId = contactId || `cont-${Date.now()}`;
@@ -3839,7 +4231,8 @@ export function useSupabaseChat(
         id: convId,
         accountId: targetAccountId,
         contactId: resolvedContactId,
-        channelId: params.channelId,
+        channelId: normalizedChannelId,
+        channelName: resolvedChannelName,
         status: 'human',
         crmStage: 'novo_lead',
         contact: {
@@ -3851,7 +4244,8 @@ export function useSupabaseChat(
             contactObj?.avatar_url ||
             `https://ui-avatars.com/api/?name=${encodeURIComponent(params.name)}&background=00a884&color=fff`,
           channel: params.channelType,
-          channelId: params.channelId,
+          channelId: normalizedChannelId,
+          channelName: resolvedChannelName,
           coexistenceEnabled: true,
           aiStatus: 'inactive',
           crm: { dealStage: 'novo_lead', notes: [] },
@@ -3880,6 +4274,7 @@ export function useSupabaseChat(
             c.id === convId
               ? {
                   ...c,
+                  channelName: resolvedChannelName || c.channelName,
                   status: 'human',
                   lastMessage: {
                     text: params.messageText,
@@ -3911,7 +4306,7 @@ export function useSupabaseChat(
 
       return convId;
     },
-    [currentAccountId, allowedAccountIds, isSupabaseConfigured, selectConversation, sendMessage]
+    [currentAccountId, isAuthorizedRealAccountId, selectConversation, sendMessage]
   );
 
   return {

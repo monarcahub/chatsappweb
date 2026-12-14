@@ -113,6 +113,7 @@ export interface Contact {
   avatarUpdatedAt?: string;
   channel: ChannelType;
   channelId: string;
+  channelName?: string;
   coexistenceEnabled: boolean;
   aiStatus: AIStatus;
   status?: ConversationStatus;
@@ -152,6 +153,7 @@ export interface Conversation {
   accountId?: string;
   contactId?: string;
   channelId?: string;
+  channelName?: string;
   contact: Contact;
   // CRÍTICO: 'ai' = IA respondendo | 'human' = Atendente assumiu | 'closed' = Conversa finalizada
   status: ConversationStatus;
