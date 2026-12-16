@@ -65,6 +65,8 @@ import { TelegramIcon } from './TelegramIcon';
 import { QuickReply } from '../types';
 import { resolveConversationChannelInfo, ChannelSummary } from '../utils/channelDisplay';
 import { QuickRepliesMenu } from './QuickRepliesMenu';
+import { MetaAdReferralCard } from './MetaAdReferralCard';
+import { extractMetaAdReferral } from '../utils/metaReferral';
 import {
   detectSlashTrigger,
   filterQuickReplies,
@@ -1983,6 +1985,14 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                     </div>
                   </>
                 )}
+
+                {/* Card compacto de referência a anúncio da Meta (somente mensagens recebidas com referral.source_type === 'ad') */}
+                {(() => {
+                  const adReferral = isCustomer ? extractMetaAdReferral(msg.metadata) : null;
+                  return adReferral ? (
+                    <MetaAdReferralCard referral={adReferral} darkMode={darkMode} />
+                  ) : null;
+                })()}
 
                 {/* Renderização de Conteúdo: Áudio, Figurinha (Sticker), GIF, Imagem ou Texto */}
                 {(() => {

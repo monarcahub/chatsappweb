@@ -21,6 +21,7 @@ import { AuthProvider, useAuth } from './context/AuthContext';
 import { useSupabaseChat } from './hooks/useSupabaseChat';
 import { useSubscriptionStatus } from './hooks/useSubscriptionStatus';
 import { useQuickReplies } from './hooks/useQuickReplies';
+import { useConversationAdReferral } from './hooks/useConversationAdReferral';
 import { QuickRepliesManagerModal } from './components/QuickRepliesManagerModal';
 import { ChannelType, Tag, ToolsSection } from './types';
 import { INITIAL_TAGS } from './data/mockData';
@@ -466,6 +467,16 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
   const selectedConversation = conversations.find((c) => c.id === selectedId) || null;
   const currentMessages = selectedId && messages[selectedId] ? messages[selectedId] : [];
   const totalUnreadCount = conversations.reduce((acc, c) => acc + c.unreadCount, 0);
+
+  const { leadAdReferral } = useConversationAdReferral({
+    conversationId: selectedConversation?.id || null,
+    conversationAccountId:
+      selectedConversation?.accountId || selectedConversation?.contact?.accountId,
+    currentAccountId: currentAccount?.id || '',
+    allowedAccountIds: authorizedAccountIds,
+    loadedMessages: currentMessages,
+    enabled: Boolean(selectedConversation && isRightPanelOpen),
+  });
 
   // Sistema de Notificações Visuais Flutuantes In-App (WhatsApp Web Style)
   const [inAppNotification, setInAppNotification] = useState<{
@@ -987,6 +998,7 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
               onCreateCustomTag={createCustomTag}
               darkMode={darkMode}
               onUpdateContactName={(newName) => updateContact(selectedConversation.id, { name: newName })}
+              leadAdReferral={leadAdReferral}
             />
           </div>
         )}

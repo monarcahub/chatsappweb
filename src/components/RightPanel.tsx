@@ -22,8 +22,19 @@ import {
   Phone,
   User,
   Pencil,
+  Megaphone,
+  ExternalLink,
+  Image as ImageIcon,
+  Video,
 } from 'lucide-react';
-import { Contact, AIStatus, Tag, CRMStage, ConversationStatus } from '../types';
+import {
+  Contact,
+  AIStatus,
+  Tag,
+  CRMStage,
+  ConversationStatus,
+  SanitizedMetaAdReferral,
+} from '../types';
 import { TelegramIcon } from './TelegramIcon';
 import { resolveConversationChannelInfo, ChannelSummary } from '../utils/channelDisplay';
 
@@ -44,6 +55,7 @@ interface RightPanelProps {
   darkMode: boolean;
   onUpdateContactName?: (name: string) => void;
   onCreateCustomTag?: (name: string, color?: string) => Tag;
+  leadAdReferral?: SanitizedMetaAdReferral | null;
 }
 
 export const PRESET_TAG_COLORS = [
@@ -76,6 +88,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   darkMode,
   onUpdateContactName,
   onCreateCustomTag,
+  leadAdReferral = null,
 }) => {
   const [newNoteText, setNewNoteText] = useState('');
   const [dealValInput, setDealValInput] = useState(contact.crm.dealValue?.toString() || '');
@@ -86,11 +99,16 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   const [showJsonPreview, setShowJsonPreview] = useState(false);
   const [isEditingName, setIsEditingName] = useState(false);
   const [editedName, setEditedName] = useState(contact.name);
+  const [adThumbError, setAdThumbError] = useState(false);
 
   useEffect(() => {
     setEditedName(contact.name);
     setIsEditingName(false);
   }, [contact.id, contact.name]);
+
+  useEffect(() => {
+    setAdThumbError(false);
+  }, [leadAdReferral?.thumbnailUrl, contact.id]);
 
   const handleSaveName = () => {
     if (editedName.trim() && onUpdateContactName) {
@@ -312,6 +330,135 @@ export const RightPanel: React.FC<RightPanelProps> = ({
             )}
           </div>
         </div>
+
+        {/* Origem do lead (Meta Ads) — exibida apenas quando houver mensagem com referral.source_type === 'ad' */}
+        {leadAdReferral && (
+          <div
+            data-testid="right-panel-lead-origin"
+            className={`p-3.5 rounded-xl border ${
+              darkMode ? 'bg-[#202c33] border-[#222e35]' : 'bg-white border-[#e9edef]'
+            }`}
+          >
+            <div className="flex items-center justify-between mb-2.5 gap-2">
+              <div className="flex items-center gap-1.5 font-semibold text-xs text-[#00a884]">
+                <Megaphone className="w-3.5 h-3.5 shrink-0" />
+                <span>Origem do lead</span>
+              </div>
+              <span
+                className={`text-[10px] font-semibold px-2 py-0.5 rounded-full border shrink-0 ${
+                  darkMode
+                    ? 'bg-[#00a884]/15 text-[#34d399] border-[#00a884]/30'
+                    : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                }`}
+              >
+                Meta Ads
+              </span>
+            </div>
+
+            <div className="flex items-start gap-2.5">
+              {(leadAdReferral.thumbnailUrl || leadAdReferral.mediaType) && (
+                <div
+                  className={`w-14 h-14 rounded-lg overflow-hidden shrink-0 flex items-center justify-center border ${
+                    darkMode
+                      ? 'bg-[#111b21] border-[#2a3942] text-[#8696a0]'
+                      : 'bg-[#f0f2f5] border-[#d1d7db] text-[#667781]'
+                  }`}
+                >
+                  {leadAdReferral.thumbnailUrl && !adThumbError ? (
+                    <img
+                      src={leadAdReferral.thumbnailUrl}
+                      alt={leadAdReferral.headline || 'Miniatura do anúncio'}
+                      loading="lazy"
+                      referrerPolicy="no-referrer"
+                      onError={() => setAdThumbError(true)}
+                      className="w-full h-full object-cover"
+                    />
+                  ) : leadAdReferral.mediaType === 'video' ? (
+                    <Video className="w-5 h-5 text-[#00a884]" aria-label="Vídeo" />
+                  ) : (
+                    <ImageIcon className="w-5 h-5 text-[#00a884]" aria-label="Imagem" />
+                  )}
+                </div>
+              )}
+
+              <div className="min-w-0 flex-1 space-y-1 text-xs">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <span className={darkMode ? 'text-[#8696a0]' : 'text-[#54656f]'}>Origem:</span>
+                  <span className={`font-semibold ${darkMode ? 'text-[#e9edef]' : 'text-[#111b21]'}`}>
+                    Meta Ads
+                  </span>
+                </div>
+
+                {leadAdReferral.headline && (
+                  <div>
+                    <span className={`block text-[11px] ${darkMode ? 'text-[#8696a0]' : 'text-[#54656f]'}`}>
+                      Título do anúncio
+                    </span>
+                    <p
+                      className={`font-medium leading-snug line-clamp-2 break-words ${
+                        darkMode ? 'text-[#e9edef]' : 'text-[#111b21]'
+                      }`}
+                    >
+                      {leadAdReferral.headline}
+                    </p>
+                  </div>
+                )}
+
+                {leadAdReferral.mediaTypeLabel && (
+                  <div className="flex items-center gap-1.5 text-[11px]">
+                    <span className={darkMode ? 'text-[#8696a0]' : 'text-[#54656f]'}>
+                      Formato da mídia:
+                    </span>
+                    <span
+                      className={`inline-flex items-center gap-1 font-medium ${
+                        darkMode ? 'text-[#d1d7db]' : 'text-[#111b21]'
+                      }`}
+                    >
+                      {leadAdReferral.mediaType === 'video' ? (
+                        <Video className="w-3 h-3 text-[#00a884]" />
+                      ) : (
+                        <ImageIcon className="w-3 h-3 text-[#00a884]" />
+                      )}
+                      <span>{leadAdReferral.mediaTypeLabel}</span>
+                    </span>
+                  </div>
+                )}
+
+                {leadAdReferral.sourceId && (
+                  <div className="flex items-center gap-1.5 text-[11px] min-w-0">
+                    <span className={`shrink-0 ${darkMode ? 'text-[#8696a0]' : 'text-[#54656f]'}`}>
+                      ID do anúncio:
+                    </span>
+                    <span
+                      className={`font-mono truncate ${
+                        darkMode ? 'text-[#d1d7db]' : 'text-[#111b21]'
+                      }`}
+                      title={leadAdReferral.sourceId}
+                    >
+                      {leadAdReferral.sourceId}
+                    </span>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {leadAdReferral.sourceUrl && (
+              <div className="mt-2.5 pt-2 border-t border-gray-700/20">
+                <a
+                  href={leadAdReferral.sourceUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className={`inline-flex items-center gap-1.5 text-xs font-medium hover:underline underline-offset-2 ${
+                    darkMode ? 'text-[#53bdeb]' : 'text-[#027eb5]'
+                  }`}
+                >
+                  <span>Visualizar publicação</span>
+                  <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                </a>
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Funil de Vendas (CRM Stage) */}
         <div

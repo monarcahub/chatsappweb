@@ -122,6 +122,43 @@ export interface Contact {
   createdAt?: string;
 }
 
+export interface MetaReferralWelcomeButton {
+  type?: string;
+  url?: string;
+}
+
+export interface MetaReferralWelcomeMessage {
+  text?: string;
+  button?: MetaReferralWelcomeButton;
+}
+
+export interface MetaReferral {
+  source_type?: string;
+  source_id?: string;
+  source_url?: string;
+  headline?: string;
+  body?: string;
+  media_type?: string;
+  video_url?: string;
+  image_url?: string;
+  thumbnail_url?: string;
+  ctwa_clid?: string;
+  welcome_message?: MetaReferralWelcomeMessage;
+  [key: string]: any;
+}
+
+export interface SanitizedMetaAdReferral {
+  sourceType: 'ad';
+  sourceId?: string;
+  sourceUrl?: string;
+  headline?: string;
+  body?: string;
+  mediaType?: 'image' | 'video' | 'other';
+  mediaTypeLabel?: 'Imagem' | 'Vídeo';
+  thumbnailUrl?: string;
+  videoUrl?: string;
+}
+
 export interface Message {
   id: string;
   accountId?: string;
@@ -144,6 +181,7 @@ export interface Message {
     tokensUsed?: number;
     quickReplies?: string[];
     channel?: ChannelType;
+    referral?: MetaReferral;
     [key: string]: any;
   };
 }

@@ -813,7 +813,9 @@ export function useSupabaseChat(
                     curr.timestamp !== next.timestamp ||
                     curr.reaction !== next.reaction ||
                     Boolean(curr.isStarred) !== Boolean(next.isStarred) ||
-                    curr.metadata?.wamid !== next.metadata?.wamid
+                    curr.metadata?.wamid !== next.metadata?.wamid ||
+                    curr.metadata?.referral?.source_type !== next.metadata?.referral?.source_type ||
+                    curr.metadata?.referral?.source_id !== next.metadata?.referral?.source_id
                   );
                 });
               if (!hasChanges) {
