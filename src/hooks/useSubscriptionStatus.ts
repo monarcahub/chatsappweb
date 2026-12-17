@@ -45,13 +45,322 @@ function extractRpcPayload(raw: unknown): Record<string, any> | null {
   return null;
 }
 
-function computeDaysRemainingFromIso(isoEnd: string | null): number | null {
+function computeDaysRemainingFromIso(isoEnd: string | null, nowMs: number = Date.now()): number | null {
   if (!isoEnd) return null;
   const endTime = new Date(isoEnd).getTime();
   if (!Number.isFinite(endTime)) return null;
-  const diffMs = endTime - Date.now();
+  const diffMs = endTime - nowMs;
   if (diffMs <= 0) return 0;
   return Math.ceil(diffMs / (1000 * 60 * 60 * 24));
+}
+
+export interface AiQuotaDisplayMetrics {
+  confirmed: number;
+  quota: number | null;
+  remaining: number | null;
+  isUnlimited: boolean;
+  rawPercentage: number;
+  barWidthPercentage: number;
+  formattedPercentage: string;
+}
+
+const PT_BR_PERCENT_FORMATTER = new Intl.NumberFormat('pt-BR', {
+  minimumFractionDigits: 0,
+  maximumFractionDigits: 2,
+});
+
+export function computeAiQuotaDisplay(
+  status: Pick<AccountSubscriptionStatus, 'aiConfirmed' | 'aiConsumed' | 'aiQuota' | 'aiRemaining'>
+): AiQuotaDisplayMetrics {
+  const confirmedSource =
+    typeof status.aiConfirmed === 'number' && Number.isFinite(status.aiConfirmed)
+      ? status.aiConfirmed
+      : typeof status.aiConsumed === 'number' && Number.isFinite(status.aiConsumed)
+      ? status.aiConsumed
+      : 0;
+  const confirmed = Math.max(0, confirmedSource);
+  const quota =
+    typeof status.aiQuota === 'number' && Number.isFinite(status.aiQuota)
+      ? Math.max(0, status.aiQuota)
+      : null;
+  const isUnlimited = quota === null;
+  const remaining =
+    !isUnlimited && typeof status.aiRemaining === 'number' && Number.isFinite(status.aiRemaining)
+      ? Math.max(0, status.aiRemaining)
+      : null;
+
+  const rawPercentage =
+    !isUnlimited && quota !== null && quota > 0 ? Math.max(0, (confirmed / quota) * 100) : 0;
+  const barWidthPercentage = Math.min(100, Math.max(0, rawPercentage));
+  const roundedForLabel = Math.round((rawPercentage + Number.EPSILON) * 100) / 100;
+  const formattedPercentage = PT_BR_PERCENT_FORMATTER.format(
+    Object.is(roundedForLabel, -0) ? 0 : roundedForLabel
+  );
+
+  return {
+    confirmed,
+    quota,
+    remaining,
+    isUnlimited,
+    rawPercentage,
+    barWidthPercentage,
+    formattedPercentage,
+  };
+}
+
+export interface MapSubscriptionStatusParams {
+  accountId: string;
+  rpcData?: unknown;
+  subRow?: Record<string, any> | null;
+  activeChannelsFromTable?: number | null;
+  nowMs?: number;
+}
+
+export function mapSubscriptionStatusPayload({
+  accountId,
+  rpcData,
+  subRow = null,
+  activeChannelsFromTable = null,
+  nowMs = Date.now(),
+}: MapSubscriptionStatusParams): AccountSubscriptionStatus {
+  const rpcPayload = extractRpcPayload(rpcData);
+  const rpcKeys = rpcPayload ? Object.keys(rpcPayload) : [];
+
+  const planFromJoin =
+    subRow?.subscription_plans && typeof subRow.subscription_plans === 'object'
+      ? Array.isArray(subRow.subscription_plans)
+        ? subRow.subscription_plans[0]
+        : subRow.subscription_plans
+      : null;
+
+  const rpcActiveChannels = toFiniteNumber(
+    rpcPayload?.active_channels_count ??
+      rpcPayload?.active_channels ??
+      rpcPayload?.channels_active ??
+      rpcPayload?.activeChannelsCount ??
+      rpcPayload?.activeChannels
+  );
+
+  if (!rpcPayload && !subRow) {
+    return {
+      accountId,
+      hasSubscription: false,
+      planId: null,
+      planName: 'Assinatura não localizada',
+      status: 'inactive',
+      isTrial: false,
+      isLegacy: false,
+      isExpired: false,
+      trialStartedAt: null,
+      trialEndsAt: null,
+      currentPeriodStart: null,
+      currentPeriodEnd: null,
+      daysRemaining: null,
+      aiQuota: null,
+      aiConfirmed: 0,
+      aiPending: 0,
+      aiConsumed: 0,
+      aiActiveReservations: 0,
+      aiEffectiveConsumed: 0,
+      aiRemaining: null,
+      isQuotaExhausted: false,
+      maxActiveChannels: null,
+      activeChannelsCount: activeChannelsFromTable ?? 0,
+      allowChannelReplacement: true,
+      humanAttendancePreserved: true,
+      rawRpcKeys: rpcKeys,
+    };
+  }
+
+  const raw = rpcPayload || {};
+
+  const planId =
+    toNullableString(raw.plan_id ?? raw.planId ?? raw.subscription_plan_id ?? subRow?.plan_id) ||
+    null;
+
+  const isLegacy =
+    planId === 'legacy_grandfathered' ||
+    raw.is_legacy === true ||
+    raw.isLegacy === true ||
+    raw.legacy === true;
+
+  const status =
+    toNullableString(raw.status ?? raw.subscription_status ?? subRow?.status) || 'active';
+
+  const isTrial =
+    !isLegacy &&
+    (planId === 'trial_7d' ||
+      Boolean(planId && planId.toLowerCase().startsWith('trial')) ||
+      status === 'trialing' ||
+      raw.is_trial === true ||
+      raw.isTrial === true ||
+      planFromJoin?.is_trial === true);
+
+  const rawPlanName =
+    toNullableString(raw.plan_name ?? raw.planName ?? raw.name ?? planFromJoin?.name) || null;
+
+  const planName = isLegacy
+    ? rawPlanName || 'Operação Ativa (Legado)'
+    : rawPlanName || (isTrial ? 'Avaliação Gratuita (7 dias)' : planId || 'Plano Ativo');
+
+  const trialStartedAt = isLegacy
+    ? null
+    : toNullableString(
+        raw.trial_started_at ??
+          raw.trialStartedAt ??
+          raw.started_at ??
+          subRow?.trial_started_at ??
+          subRow?.created_at
+      );
+
+  // Regra crítica: legacy_grandfathered possui trial_ends_at = NULL e nunca deve mostrar expiração
+  const trialEndsAt = isLegacy
+    ? null
+    : toNullableString(
+        raw.trial_ends_at ?? raw.trialEndsAt ?? raw.expires_at ?? subRow?.trial_ends_at
+      );
+
+  const currentPeriodStart = toNullableString(
+    raw.current_period_start ?? raw.currentPeriodStart ?? subRow?.current_period_start
+  );
+  const currentPeriodEnd = isLegacy
+    ? null
+    : toNullableString(
+        raw.current_period_end ?? raw.currentPeriodEnd ?? subRow?.current_period_end
+      );
+
+  const rpcDaysRemaining = toFiniteNumber(
+    raw.days_remaining ?? raw.daysRemaining ?? raw.trial_days_remaining
+  );
+  const daysRemaining = isLegacy
+    ? null
+    : rpcDaysRemaining !== null
+    ? Math.max(0, Math.ceil(rpcDaysRemaining))
+    : computeDaysRemainingFromIso(trialEndsAt, nowMs);
+
+  const aiQuota = isLegacy
+    ? null
+    : raw.ai_quota !== undefined
+    ? toFiniteNumber(raw.ai_quota)
+    : toFiniteNumber(
+        raw.ai_response_quota ??
+          raw.ai_responses_quota ??
+          raw.ai_limit ??
+          raw.ai_responses_limit ??
+          raw.aiQuota ??
+          planFromJoin?.ai_response_quota
+      );
+
+  // Fonte oficial de respostas efetivamente consumidas: ai_confirmed
+  // Nunca derivar consumo confirmado como (ai_quota - ai_remaining)
+  const rpcAiConfirmed = toFiniteNumber(
+    raw.ai_confirmed ??
+      raw.aiConfirmed ??
+      raw.ai_consumed ??
+      raw.ai_responses_consumed ??
+      raw.ai_used ??
+      raw.ai_responses_used ??
+      raw.aiConsumed
+  );
+  const aiConfirmed = rpcAiConfirmed !== null ? Math.max(0, rpcAiConfirmed) : 0;
+  const aiConsumed = aiConfirmed;
+
+  // Fonte oficial de reservas pendentes: ai_pending
+  const rpcAiPending = toFiniteNumber(
+    raw.ai_pending ??
+      raw.aiPending ??
+      raw.ai_active_reservations ??
+      raw.active_reservations ??
+      raw.ai_reserved ??
+      raw.aiActiveReservations
+  );
+  const aiPending = rpcAiPending !== null ? Math.max(0, rpcAiPending) : 0;
+  const aiActiveReservations = aiPending;
+
+  const rpcEffectiveConsumed = toFiniteNumber(
+    raw.ai_effective_consumed ?? raw.effective_ai_consumed ?? raw.aiEffectiveConsumed
+  );
+  const aiEffectiveConsumed =
+    rpcEffectiveConsumed !== null ? Math.max(0, rpcEffectiveConsumed) : aiConfirmed + aiPending;
+
+  const rpcAiRemaining = toFiniteNumber(
+    raw.ai_remaining ?? raw.ai_responses_remaining ?? raw.aiRemaining
+  );
+  const aiRemaining =
+    isLegacy || aiQuota === null
+      ? null
+      : rpcAiRemaining !== null
+      ? Math.max(0, rpcAiRemaining)
+      : Math.max(0, aiQuota - aiEffectiveConsumed);
+
+  const isExpired =
+    !isLegacy &&
+    (raw.is_expired === true ||
+      raw.isExpired === true ||
+      status === 'expired' ||
+      (isTrial &&
+        (daysRemaining === 0 ||
+          (trialEndsAt !== null && new Date(trialEndsAt).getTime() <= nowMs))));
+
+  const isQuotaExhausted =
+    !isLegacy &&
+    (raw.is_quota_exhausted === true ||
+      raw.isQuotaExhausted === true ||
+      raw.ai_suspended === true ||
+      (aiQuota !== null && aiQuota > 0 && aiEffectiveConsumed >= aiQuota));
+
+  const maxActiveChannels = isLegacy
+    ? null
+    : toFiniteNumber(
+        raw.max_active_channels ??
+          raw.max_channels ??
+          raw.channel_limit ??
+          raw.maxActiveChannels ??
+          planFromJoin?.max_active_channels
+      );
+
+  const activeChannelsCount = rpcActiveChannels ?? activeChannelsFromTable ?? 0;
+
+  const allowChannelReplacement =
+    typeof raw.allow_channel_replacement === 'boolean'
+      ? raw.allow_channel_replacement
+      : typeof raw.can_replace_channel === 'boolean'
+      ? raw.can_replace_channel
+      : true;
+
+  const humanAttendancePreserved =
+    typeof raw.human_attendance_preserved === 'boolean'
+      ? raw.human_attendance_preserved
+      : !isExpired;
+
+  return {
+    accountId,
+    hasSubscription: raw.has_subscription !== false,
+    planId,
+    planName,
+    status,
+    isTrial,
+    isLegacy,
+    isExpired,
+    trialStartedAt,
+    trialEndsAt,
+    currentPeriodStart,
+    currentPeriodEnd,
+    daysRemaining,
+    aiQuota,
+    aiConfirmed,
+    aiPending,
+    aiConsumed,
+    aiActiveReservations,
+    aiEffectiveConsumed,
+    aiRemaining,
+    isQuotaExhausted,
+    maxActiveChannels,
+    activeChannelsCount,
+    allowChannelReplacement,
+    humanAttendancePreserved,
+    rawRpcKeys: rpcKeys,
+  };
 }
 
 export function useSubscriptionStatus(accountId?: string | null): UseSubscriptionStatusResult {
@@ -216,7 +525,6 @@ export function useSubscriptionStatus(accountId?: string | null): UseSubscriptio
           }
 
           const rpcPayload = extractRpcPayload(rpcData);
-          const rpcKeys = rpcPayload ? Object.keys(rpcPayload) : [];
 
           // 2. Complemento read-only em account_subscriptions + subscription_plans (RLS)
           //    caso a RPC não retorne algum campo de exibição.
@@ -269,13 +577,6 @@ export function useSubscriptionStatus(accountId?: string | null): UseSubscriptio
             }
           }
 
-          const planFromJoin =
-            subRow?.subscription_plans && typeof subRow.subscription_plans === 'object'
-              ? Array.isArray(subRow.subscription_plans)
-                ? subRow.subscription_plans[0]
-                : subRow.subscription_plans
-              : null;
-
           // 3. Contagem real de canais ativos caso a RPC não forneça
           let activeChannelsFromTable: number | null = null;
           const rpcActiveChannels = toFiniteNumber(
@@ -311,219 +612,14 @@ export function useSubscriptionStatus(accountId?: string | null): UseSubscriptio
             return;
           }
 
-          // Se a consulta foi bem-sucedida, mas nenhum registro de assinatura foi retornado
-          if (!rpcPayload && !subRow) {
-            setSubscriptionStatus({
+          setSubscriptionStatus(
+            mapSubscriptionStatusPayload({
               accountId: targetAccountId,
-              hasSubscription: false,
-              planId: null,
-              planName: 'Assinatura não localizada',
-              status: 'inactive',
-              isTrial: false,
-              isLegacy: false,
-              isExpired: false,
-              trialStartedAt: null,
-              trialEndsAt: null,
-              currentPeriodStart: null,
-              currentPeriodEnd: null,
-              daysRemaining: null,
-              aiQuota: null,
-              aiConsumed: 0,
-              aiActiveReservations: 0,
-              aiEffectiveConsumed: 0,
-              aiRemaining: null,
-              isQuotaExhausted: false,
-              maxActiveChannels: null,
-              activeChannelsCount: activeChannelsFromTable ?? 0,
-              allowChannelReplacement: true,
-              humanAttendancePreserved: true,
-              rawRpcKeys: rpcKeys,
-            });
-            setError(null);
-            return;
-          }
-
-          const raw = rpcPayload || {};
-
-          const planId =
-            toNullableString(raw.plan_id ?? raw.planId ?? raw.subscription_plan_id ?? subRow?.plan_id) ||
-            null;
-
-          const isLegacy =
-            planId === 'legacy_grandfathered' ||
-            raw.is_legacy === true ||
-            raw.isLegacy === true ||
-            raw.legacy === true;
-
-          const status =
-            toNullableString(raw.status ?? raw.subscription_status ?? subRow?.status) || 'active';
-
-          const isTrial =
-            !isLegacy &&
-            (planId === 'trial_7d' ||
-              Boolean(planId && planId.toLowerCase().startsWith('trial')) ||
-              status === 'trialing' ||
-              raw.is_trial === true ||
-              raw.isTrial === true ||
-              planFromJoin?.is_trial === true);
-
-          const rawPlanName =
-            toNullableString(
-              raw.plan_name ?? raw.planName ?? raw.name ?? planFromJoin?.name
-            ) || null;
-
-          const planName = isLegacy
-            ? rawPlanName || 'Operação Ativa (Legado)'
-            : rawPlanName || (isTrial ? 'Avaliação Gratuita (7 dias)' : planId || 'Plano Ativo');
-
-          const trialStartedAt = isLegacy
-            ? null
-            : toNullableString(
-                raw.trial_started_at ??
-                  raw.trialStartedAt ??
-                  raw.started_at ??
-                  subRow?.trial_started_at ??
-                  subRow?.created_at
-              );
-
-          // Regra crítica: legacy_grandfathered possui trial_ends_at = NULL e nunca deve mostrar expiração
-          const trialEndsAt = isLegacy
-            ? null
-            : toNullableString(
-                raw.trial_ends_at ?? raw.trialEndsAt ?? raw.expires_at ?? subRow?.trial_ends_at
-              );
-
-          const currentPeriodStart = toNullableString(
-            raw.current_period_start ?? raw.currentPeriodStart ?? subRow?.current_period_start
+              rpcData,
+              subRow,
+              activeChannelsFromTable,
+            })
           );
-          const currentPeriodEnd = isLegacy
-            ? null
-            : toNullableString(
-                raw.current_period_end ?? raw.currentPeriodEnd ?? subRow?.current_period_end
-              );
-
-          const rpcDaysRemaining = toFiniteNumber(
-            raw.days_remaining ?? raw.daysRemaining ?? raw.trial_days_remaining
-          );
-          const daysRemaining = isLegacy
-            ? null
-            : rpcDaysRemaining !== null
-            ? Math.max(0, Math.ceil(rpcDaysRemaining))
-            : computeDaysRemainingFromIso(trialEndsAt);
-
-          const aiQuota = isLegacy
-            ? null
-            : toFiniteNumber(
-                raw.ai_quota ??
-                  raw.ai_response_quota ??
-                  raw.ai_responses_quota ??
-                  raw.ai_limit ??
-                  raw.ai_responses_limit ??
-                  raw.aiQuota ??
-                  planFromJoin?.ai_response_quota
-              );
-
-          const aiConsumed =
-            toFiniteNumber(
-              raw.ai_consumed ??
-                raw.ai_responses_consumed ??
-                raw.ai_used ??
-                raw.ai_responses_used ??
-                raw.aiConsumed
-            ) ?? 0;
-
-          const aiActiveReservations =
-            toFiniteNumber(
-              raw.ai_active_reservations ??
-                raw.active_reservations ??
-                raw.ai_reserved ??
-                raw.aiActiveReservations
-            ) ?? 0;
-
-          const rpcEffectiveConsumed = toFiniteNumber(
-            raw.ai_effective_consumed ??
-              raw.effective_ai_consumed ??
-              raw.aiEffectiveConsumed
-          );
-          const aiEffectiveConsumed =
-            rpcEffectiveConsumed !== null ? rpcEffectiveConsumed : aiConsumed + aiActiveReservations;
-
-          const rpcAiRemaining = toFiniteNumber(
-            raw.ai_remaining ?? raw.ai_responses_remaining ?? raw.aiRemaining
-          );
-          const aiRemaining =
-            isLegacy || aiQuota === null
-              ? null
-              : rpcAiRemaining !== null
-              ? Math.max(0, rpcAiRemaining)
-              : Math.max(0, aiQuota - aiEffectiveConsumed);
-
-          const isExpired =
-            !isLegacy &&
-            (raw.is_expired === true ||
-              raw.isExpired === true ||
-              status === 'expired' ||
-              (isTrial &&
-                (daysRemaining === 0 ||
-                  (trialEndsAt !== null && new Date(trialEndsAt).getTime() <= Date.now()))));
-
-          const isQuotaExhausted =
-            !isLegacy &&
-            (raw.is_quota_exhausted === true ||
-              raw.isQuotaExhausted === true ||
-              raw.ai_suspended === true ||
-              (aiQuota !== null && aiQuota > 0 && aiEffectiveConsumed >= aiQuota));
-
-          const maxActiveChannels = isLegacy
-            ? null
-            : toFiniteNumber(
-                raw.max_active_channels ??
-                  raw.max_channels ??
-                  raw.channel_limit ??
-                  raw.maxActiveChannels ??
-                  planFromJoin?.max_active_channels
-              );
-
-          const activeChannelsCount = rpcActiveChannels ?? activeChannelsFromTable ?? 0;
-
-          const allowChannelReplacement =
-            typeof raw.allow_channel_replacement === 'boolean'
-              ? raw.allow_channel_replacement
-              : typeof raw.can_replace_channel === 'boolean'
-              ? raw.can_replace_channel
-              : true;
-
-          const humanAttendancePreserved =
-            typeof raw.human_attendance_preserved === 'boolean'
-              ? raw.human_attendance_preserved
-              : !isExpired;
-
-          setSubscriptionStatus({
-            accountId: targetAccountId,
-            hasSubscription: raw.has_subscription !== false,
-            planId,
-            planName,
-            status,
-            isTrial,
-            isLegacy,
-            isExpired,
-            trialStartedAt,
-            trialEndsAt,
-            currentPeriodStart,
-            currentPeriodEnd,
-            daysRemaining,
-            aiQuota,
-            aiConsumed,
-            aiActiveReservations,
-            aiEffectiveConsumed,
-            aiRemaining,
-            isQuotaExhausted,
-            maxActiveChannels,
-            activeChannelsCount,
-            allowChannelReplacement,
-            humanAttendancePreserved,
-            rawRpcKeys: rpcKeys,
-          });
           setError(null);
         } catch (err: any) {
           if (

@@ -26,6 +26,7 @@ import {
 import { Account, AccountSubscriptionStatus, ToolsSection } from '../types';
 import { supabase, isSupabaseConfigured, ensureSupabaseConfig } from '../lib/supabase';
 import { formatSaoPauloFull } from '../utils/dateFormat';
+import { computeAiQuotaDisplay } from '../hooks/useSubscriptionStatus';
 
 interface ToolsViewProps {
   darkMode: boolean;
@@ -799,53 +800,75 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
                     </div>
 
                     {/* Franquia de Respostas da IA */}
-                    <div
-                      className={`p-4 rounded-xl border space-y-3 ${
-                        darkMode ? 'bg-[#202c33] border-[#2f3b43]' : 'bg-white border-[#e9edef]'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                          <Bot className="w-4 h-4 text-purple-400" />
-                          <h4 className="font-bold text-xs">Franquia de Respostas da IA</h4>
-                        </div>
-                        <span className="text-xs font-bold">
-                          {subscriptionStatus.aiEffectiveConsumed} / {subscriptionStatus.aiQuota ?? 500}
-                        </span>
-                      </div>
-
-                      {(() => {
-                        const quota = subscriptionStatus.aiQuota ?? 500;
-                        const used = subscriptionStatus.aiEffectiveConsumed;
-                        const pct = quota > 0 ? Math.min(100, Math.round((used / quota) * 100)) : 0;
-                        const barColor =
-                          pct >= 100 ? 'bg-rose-500' : pct >= 80 ? 'bg-amber-500' : 'bg-[#00a884]';
-                        return (
-                          <div className="space-y-1.5">
-                            <div className="h-2.5 w-full rounded-full bg-black/25 overflow-hidden">
-                              <div
-                                className={`h-full transition-all duration-300 ${barColor}`}
-                                style={{ width: `${pct}%` }}
-                              />
+                    {(() => {
+                      const quotaDisplay = computeAiQuotaDisplay(subscriptionStatus);
+                      const barColor =
+                        quotaDisplay.barWidthPercentage >= 100
+                          ? 'bg-rose-500'
+                          : quotaDisplay.barWidthPercentage >= 80
+                          ? 'bg-amber-500'
+                          : 'bg-[#00a884]';
+                      return (
+                        <div
+                          className={`p-4 rounded-xl border space-y-3 ${
+                            darkMode ? 'bg-[#202c33] border-[#2f3b43]' : 'bg-white border-[#e9edef]'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2">
+                              <Bot className="w-4 h-4 text-purple-400" />
+                              <h4 className="font-bold text-xs">Franquia de Respostas da IA</h4>
                             </div>
+                            <span className="text-xs font-bold">
+                              {quotaDisplay.isUnlimited
+                                ? `${quotaDisplay.confirmed} / Ilimitado`
+                                : `${quotaDisplay.confirmed} / ${quotaDisplay.quota}`}
+                            </span>
+                          </div>
+
+                          {quotaDisplay.isUnlimited ? (
                             <div className="flex items-center justify-between text-[11px] text-[#8696a0]">
-                              <span>{pct}% da franquia utilizada</span>
+                              <span>Franquia ilimitada</span>
                               <span>
-                                {subscriptionStatus.aiRemaining !== null
-                                  ? `${subscriptionStatus.aiRemaining} respostas restantes`
-                                  : ''}
+                                {quotaDisplay.confirmed}{' '}
+                                {quotaDisplay.confirmed === 1
+                                  ? 'resposta utilizada'
+                                  : 'respostas utilizadas'}
                               </span>
                             </div>
-                          </div>
-                        );
-                      })()}
+                          ) : (
+                            <div className="space-y-1.5">
+                              <div className="h-2.5 w-full rounded-full bg-black/25 overflow-hidden">
+                                <div
+                                  className={`h-full transition-all duration-300 ${barColor}`}
+                                  style={{ width: `${quotaDisplay.barWidthPercentage}%` }}
+                                />
+                              </div>
+                              <div className="flex items-center justify-between text-[11px] text-[#8696a0]">
+                                <span>{quotaDisplay.formattedPercentage}% da franquia utilizada</span>
+                                <span>
+                                  {quotaDisplay.remaining !== null
+                                    ? `${quotaDisplay.remaining} ${
+                                        quotaDisplay.remaining === 1
+                                          ? 'resposta restante'
+                                          : 'respostas restantes'
+                                      }`
+                                    : ''}
+                                </span>
+                              </div>
+                            </div>
+                          )}
 
-                      <p className="text-xs text-[#8696a0] leading-relaxed">
-                        {subscriptionStatus.isQuotaExhausted
-                          ? 'A franquia de 500 respostas da IA foi atingida. Seu atendimento humano permanece ativo durante o período de avaliação.'
-                          : 'Se as 500 respostas da IA forem utilizadas antes dos 7 dias, o atendimento humano continua disponível normalmente.'}
-                      </p>
-                    </div>
+                          <p className="text-xs text-[#8696a0] leading-relaxed">
+                            {quotaDisplay.isUnlimited
+                              ? 'Seu plano atual não possui limite fixo de respostas da IA durante este período.'
+                              : subscriptionStatus.isQuotaExhausted
+                              ? `A franquia de ${quotaDisplay.quota} respostas da IA foi atingida. Seu atendimento humano permanece ativo durante o período de avaliação.`
+                              : `Se as ${quotaDisplay.quota} respostas da IA forem utilizadas antes dos 7 dias, o atendimento humano continua disponível normalmente.`}
+                          </p>
+                        </div>
+                      );
+                    })()}
 
                     {/* Regras do período de avaliação */}
                     <div
@@ -965,7 +988,7 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
                         <div>
                           <span className="text-[#8696a0] block">Respostas da IA no ciclo:</span>
                           <span className="font-semibold">
-                            {subscriptionStatus.aiEffectiveConsumed} / {subscriptionStatus.aiQuota}
+                            {subscriptionStatus.aiConfirmed} / {subscriptionStatus.aiQuota}
                           </span>
                         </div>
                       )}

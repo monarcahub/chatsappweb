@@ -241,6 +241,8 @@ export interface AccountSubscriptionStatus {
   currentPeriodEnd: string | null;
   daysRemaining: number | null;
   aiQuota: number | null;
+  aiConfirmed: number;
+  aiPending: number;
   aiConsumed: number;
   aiActiveReservations: number;
   aiEffectiveConsumed: number;
