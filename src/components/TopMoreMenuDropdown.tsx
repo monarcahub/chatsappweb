@@ -2,7 +2,7 @@ import React, { useEffect, useRef } from 'react';
 import {
   Settings,
   User,
-  Briefcase,
+  Kanban,
   Building2,
   CheckCheck,
   Lock,
@@ -150,7 +150,7 @@ export const TopMoreMenuDropdown: React.FC<TopMoreMenuDropdownProps> = ({
         </div>
       </button>
 
-      {/* 3. Ferramentas comerciais & CRM */}
+      {/* 3. CRM e Funil de Vendas */}
       {onOpenCRM && (
         <button
           id="dropdown-item-crm"
@@ -161,11 +161,11 @@ export const TopMoreMenuDropdown: React.FC<TopMoreMenuDropdownProps> = ({
           className={`w-full px-4 py-2.5 flex items-center gap-3.5 transition-colors text-left cursor-pointer group ${hoverClasses}`}
           role="menuitem"
         >
-          <Briefcase className={`w-5 h-5 shrink-0 ${iconColor} group-hover:text-[#00a884] transition-colors`} />
+          <Kanban className={`w-5 h-5 shrink-0 ${iconColor} group-hover:text-[#00a884] transition-colors`} />
           <div className="flex-1 min-w-0">
-            <span className="font-medium block leading-tight">Ferramentas comerciais</span>
+            <span className="font-medium block leading-tight">CRM e Funil de Vendas</span>
             <span className="text-[11px] text-[#8696a0] block truncate">
-              Funil CRM, etiquetas e respostas
+              Oportunidades e pipeline comercial
             </span>
           </div>
         </button>

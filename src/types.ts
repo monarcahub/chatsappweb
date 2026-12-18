@@ -294,3 +294,143 @@ export interface QuickReply {
   updatedAt?: string;
 }
 
+export type CRMStageType = 'open' | 'won' | 'lost';
+export type CRMDealStatus = 'open' | 'won' | 'lost';
+export type CRMPeriodFilter = 'all' | 'today' | '7d' | '30d' | 'month';
+
+export interface CRMPipeline {
+  id: string;
+  accountId: string;
+  name: string;
+  isDefault: boolean;
+  isActive: boolean;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface CRMStageItem {
+  id: string;
+  accountId: string;
+  pipelineId: string;
+  name: string;
+  color: string;
+  position: number;
+  stageType: CRMStageType;
+  isActive: boolean;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface CRMContactSummary {
+  id: string;
+  accountId: string;
+  name: string;
+  phone?: string;
+  email?: string;
+  instagramUsername?: string;
+  avatarUrl?: string;
+}
+
+export interface CRMDeal {
+  id: string;
+  accountId: string;
+  pipelineId: string;
+  stageId: string;
+  contactId: string;
+  channelId?: string | null;
+  conversationId?: string | null;
+  title: string;
+  dealValue: number;
+  currency: string;
+  status: CRMDealStatus;
+  position: number;
+  assignedAgentId?: string | null;
+  assignedAgentName?: string | null;
+  expectedCloseDate?: string | null;
+  lossReason?: string | null;
+  closedAt?: string | null;
+  createdBy?: string | null;
+  createdAt?: string;
+  updatedAt?: string;
+  contact?: CRMContactSummary | null;
+  channelName?: string | null;
+  channelType?: ChannelType | null;
+  conversationStatus?: ConversationStatus | null;
+}
+
+export interface CRMActivity {
+  id: string;
+  accountId: string;
+  dealId: string;
+  contactId?: string | null;
+  activityType: string;
+  description: string;
+  createdBy?: string | null;
+  authorName?: string | null;
+  createdAt: string;
+}
+
+export interface CRMStageHistoryItem {
+  id: string;
+  accountId: string;
+  dealId: string;
+  fromStageId?: string | null;
+  toStageId: string;
+  fromStageName?: string | null;
+  toStageName?: string | null;
+  changedBy?: string | null;
+  changedByName?: string | null;
+  createdAt: string;
+}
+
+export interface CRMAgentOption {
+  id: string;
+  userId?: string | null;
+  accountId: string;
+  name: string;
+  email?: string;
+  role: AccountUserRole;
+}
+
+export interface CRMConversationOption {
+  id: string;
+  accountId: string;
+  contactId: string;
+  channelId?: string | null;
+  channelName?: string | null;
+  channelType?: ChannelType | null;
+  status?: ConversationStatus;
+  lastMessageAt?: string;
+}
+
+export interface CRMKpiMetrics {
+  openCount: number;
+  openValue: number;
+  wonCount: number;
+  wonValue: number;
+  lostCount: number;
+  lostValue: number;
+  closedCount: number;
+  conversionRate: number | null;
+}
+
+export interface CRMFilters {
+  search: string;
+  stageOrStatus: string; // 'all' | 'status:open' | 'status:won' | 'status:lost' | 'stage:<id>'
+  assignedAgentId: string; // 'all' | '<id>'
+  channelId: string; // 'all' | '<id>'
+  period: CRMPeriodFilter;
+}
+
+export interface CRMCreateDealDraft {
+  accountId?: string;
+  contactId?: string;
+  contactName?: string;
+  channelId?: string;
+  conversationId?: string;
+  pipelineId?: string;
+  stageId?: string;
+  title?: string;
+}
+
+

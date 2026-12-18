@@ -6,6 +6,7 @@ import {
   Brain,
   Store,
   Settings,
+  Kanban,
 } from 'lucide-react';
 import { UserAvatar } from './UserAvatar';
 
@@ -16,7 +17,8 @@ export type NavRailTab =
   | 'tools'
   | 'settings'
   | 'status'
-  | 'channels';
+  | 'channels'
+  | 'crm';
 
 interface LeftNavRailProps {
   activeTab: NavRailTab;
@@ -181,6 +183,24 @@ export const LeftNavRail: React.FC<LeftNavRailProps> = ({
           title="Status do WhatsApp"
         >
           <CircleDashed className="w-5 h-5 stroke-[2.2]" />
+        </button>
+
+        {/* CRM — Funil de Vendas */}
+        <button
+          id="rail-btn-crm"
+          onClick={() => onSelectTab('crm')}
+          className={`p-2.5 rounded-full transition-colors cursor-pointer ${
+            activeTab === 'crm'
+              ? darkMode
+                ? 'bg-[#374248] text-[#00a884]'
+                : 'bg-[#e9edef] text-[#00a884]'
+              : darkMode
+              ? 'text-[#aebac1] hover:bg-[#374248]'
+              : 'text-[#54656f] hover:bg-[#e9edef]'
+          }`}
+          title="CRM — Funil de Vendas"
+        >
+          <Kanban className="w-5 h-5" />
         </button>
       </div>
 

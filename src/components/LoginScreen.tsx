@@ -23,17 +23,31 @@ import {
   ChevronDown,
   ChevronUp,
   User,
+  CheckCircle2,
+  KeyRound,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { isValidRecoveryEmail, validateRecoveryPassword } from '../lib/authRecovery';
 
 interface LoginScreenProps {
   darkMode?: boolean;
 }
 
 export const LoginScreen: React.FC<LoginScreenProps> = ({ darkMode = true }) => {
-  const { login, registerAccount } = useAuth();
+  const {
+    login,
+    registerAccount,
+    isPasswordRecovery,
+    recoveryLinkError,
+    passwordResetNotice,
+    clearRecoveryLinkError,
+    clearPasswordResetNotice,
+    requestPasswordReset,
+    completePasswordRecovery,
+    cancelPasswordRecovery,
+  } = useAuth();
 
-  const [mode, setMode] = useState<'login' | 'register'>('login');
+  const [mode, setMode] = useState<'login' | 'register' | 'forgot_password'>('login');
   const [registerStep, setRegisterStep] = useState<1 | 2 | 3>(1);
   const [isTrialRulesOpen, setIsTrialRulesOpen] = useState(false);
 
@@ -45,6 +59,20 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ darkMode = true }) => 
   const [loginError, setLoginError] = useState<string | null>(null);
   const [registerError, setRegisterError] = useState<string | null>(null);
   const [isPrivacyModalOpen, setIsPrivacyModalOpen] = useState(false);
+
+  // Estado do fluxo "Esqueceu sua senha?"
+  const [recoveryEmail, setRecoveryEmail] = useState('');
+  const [isSendingRecovery, setIsSendingRecovery] = useState(false);
+  const [recoveryRequestError, setRecoveryRequestError] = useState<string | null>(null);
+  const [recoveryEmailSent, setRecoveryEmailSent] = useState(false);
+
+  // Estado do fluxo de redefinição de senha (PASSWORD_RECOVERY)
+  const [resetPassword, setResetPassword] = useState('');
+  const [resetConfirmPassword, setResetConfirmPassword] = useState('');
+  const [showResetPassword, setShowResetPassword] = useState(false);
+  const [showResetConfirmPassword, setShowResetConfirmPassword] = useState(false);
+  const [isResettingPassword, setIsResettingPassword] = useState(false);
+  const [resetPasswordError, setResetPasswordError] = useState<string | null>(null);
 
   // Form de cadastro de nova empresa
   const [newCompanyName, setNewCompanyName] = useState('');
@@ -130,6 +158,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ darkMode = true }) => 
     e.preventDefault();
     if (!email.trim()) return;
     setLoginError(null);
+    clearRecoveryLinkError();
+    clearPasswordResetNotice();
     setIsLoading(true);
 
     try {
@@ -142,6 +172,103 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ darkMode = true }) => 
     } finally {
       setIsLoading(false);
     }
+  };
+
+  const openForgotPasswordView = () => {
+    clearRecoveryLinkError();
+    clearPasswordResetNotice();
+    setLoginError(null);
+    setRecoveryRequestError(null);
+    setRecoveryEmailSent(false);
+    if (email.trim()) {
+      setRecoveryEmail(email.trim());
+    }
+    setMode('forgot_password');
+  };
+
+  const handleBackToLogin = () => {
+    clearRecoveryLinkError();
+    setRecoveryRequestError(null);
+    setRecoveryEmailSent(false);
+    setResetPasswordError(null);
+    setMode('login');
+  };
+
+  const handleForgotPasswordSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (isSendingRecovery) return;
+
+    setRecoveryRequestError(null);
+    clearRecoveryLinkError();
+
+    const cleanEmail = recoveryEmail.trim();
+    if (!isValidRecoveryEmail(cleanEmail)) {
+      setRecoveryRequestError('Por favor, informe um endereço de e-mail válido.');
+      return;
+    }
+
+    setIsSendingRecovery(true);
+    try {
+      const res = await requestPasswordReset(cleanEmail);
+      if (!res.success) {
+        setRecoveryRequestError(
+          res.error || 'Não foi possível enviar o link de recuperação. Tente novamente.'
+        );
+        return;
+      }
+      setRecoveryEmailSent(true);
+    } catch {
+      setRecoveryRequestError('Não foi possível enviar a solicitação agora. Tente novamente.');
+    } finally {
+      setIsSendingRecovery(false);
+    }
+  };
+
+  const handleResetPasswordSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (isResettingPassword) return;
+
+    setResetPasswordError(null);
+    const validation = validateRecoveryPassword(resetPassword, resetConfirmPassword);
+    if (!validation.valid) {
+      setResetPasswordError(validation.error || 'Verifique os requisitos da nova senha.');
+      return;
+    }
+
+    setIsResettingPassword(true);
+    try {
+      const res = await completePasswordRecovery(resetPassword);
+      if (!res.success) {
+        if (res.isExpiredSession) {
+          setResetPassword('');
+          setResetConfirmPassword('');
+          setMode('forgot_password');
+          return;
+        }
+        setResetPasswordError(res.error || 'Não foi possível redefinir sua senha.');
+        return;
+      }
+
+      setResetPassword('');
+      setResetConfirmPassword('');
+      setShowResetPassword(false);
+      setShowResetConfirmPassword(false);
+      setPassword('');
+      setMode('login');
+    } catch {
+      setResetPasswordError('Erro inesperado ao redefinir a senha. Tente novamente.');
+    } finally {
+      setIsResettingPassword(false);
+    }
+  };
+
+  const handleCancelRecovery = async () => {
+    if (isResettingPassword) return;
+    setResetPassword('');
+    setResetConfirmPassword('');
+    setResetPasswordError(null);
+    await cancelPasswordRecovery();
+    setMode('login');
   };
 
   const validateRegisterStep = (step: 1 | 2 | 3): boolean => {
@@ -345,63 +472,364 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ darkMode = true }) => 
           {/* Header do Box */}
           <div className="text-center mb-4">
             <div className="inline-flex items-center justify-center w-10 h-10 rounded-full bg-[#00a884]/15 mb-2 p-1">
-              <img
-                src="https://vhibadmtznoomdanosyj.supabase.co/storage/v1/object/public/images/ChatsAppWebAI-favicon.webp"
-                alt="ChatsApp Web AI Logo"
-                className="w-full h-full object-contain"
-              />
+              {isPasswordRecovery || mode === 'forgot_password' ? (
+                <KeyRound className="w-5 h-5 text-[#00a884]" />
+              ) : (
+                <img
+                  src="https://vhibadmtznoomdanosyj.supabase.co/storage/v1/object/public/images/ChatsAppWebAI-favicon.webp"
+                  alt="ChatsApp Web AI Logo"
+                  className="w-full h-full object-contain"
+                />
+              )}
             </div>
             <h1 className="text-lg sm:text-xl font-bold tracking-tight">
-              {mode === 'login' ? 'Acesse o painel da sua empresa' : 'Cadastre sua nova empresa'}
+              {isPasswordRecovery
+                ? 'Redefinir senha'
+                : mode === 'forgot_password'
+                ? 'Recuperar acesso'
+                : mode === 'login'
+                ? 'Acesse o painel da sua empresa'
+                : 'Cadastre sua nova empresa'}
             </h1>
             <p className="text-xs text-[#8696a0] mt-1 leading-relaxed">
-              {mode === 'login'
+              {isPasswordRecovery
+                ? 'Crie uma nova senha segura para acessar sua conta'
+                : mode === 'forgot_password'
+                ? 'Informe seu e-mail para receber o link de redefinição de senha'
+                : mode === 'login'
                 ? 'Entre com suas credenciais de atendente ou gestor'
                 : 'Crie seu ambiente de atendimento em poucos segundos'}
             </p>
           </div>
 
-          {/* Segmented Control / Tabs */}
-          <div
-            className={`flex p-1 rounded-xl border mb-4 ${
-              darkMode ? 'bg-[#111b21] border-[#313d45]' : 'bg-[#f0f2f5] border-[#d1d7db]'
-            }`}
-          >
-            <button
-              type="button"
-              onClick={() => {
-                setMode('login');
-                setRegisterError(null);
-              }}
-              className={`flex-1 py-2 text-xs font-semibold rounded-lg flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
-                mode === 'login'
-                  ? 'bg-[#00a884] text-white shadow-sm'
-                  : 'text-[#8696a0] hover:text-[#e9edef]'
+          {/* Segmented Control / Tabs (oculto durante recuperação/redefinição de senha) */}
+          {!isPasswordRecovery && mode !== 'forgot_password' && (
+            <div
+              className={`flex p-1 rounded-xl border mb-4 ${
+                darkMode ? 'bg-[#111b21] border-[#313d45]' : 'bg-[#f0f2f5] border-[#d1d7db]'
               }`}
             >
-              <LogIn className="w-3.5 h-3.5" />
-              Entrar
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setMode('register');
-                setLoginError(null);
-              }}
-              className={`flex-1 py-2 text-xs font-semibold rounded-lg flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
-                mode === 'register'
-                  ? 'bg-[#00a884] text-white shadow-sm'
-                  : 'text-[#8696a0] hover:text-[#e9edef]'
-              }`}
-            >
-              <UserPlus className="w-3.5 h-3.5" />
-              Cadastrar Empresa
-            </button>
-          </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setMode('login');
+                  setRegisterError(null);
+                }}
+                className={`flex-1 py-2 text-xs font-semibold rounded-lg flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                  mode === 'login'
+                    ? 'bg-[#00a884] text-white shadow-sm'
+                    : 'text-[#8696a0] hover:text-[#e9edef]'
+                }`}
+              >
+                <LogIn className="w-3.5 h-3.5" />
+                Entrar
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMode('register');
+                  setLoginError(null);
+                  clearRecoveryLinkError();
+                  clearPasswordResetNotice();
+                }}
+                className={`flex-1 py-2 text-xs font-semibold rounded-lg flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                  mode === 'register'
+                    ? 'bg-[#00a884] text-white shadow-sm'
+                    : 'text-[#8696a0] hover:text-[#e9edef]'
+                }`}
+              >
+                <UserPlus className="w-3.5 h-3.5" />
+                Cadastrar Empresa
+              </button>
+            </div>
+          )}
 
-          {/* Formulário de Login */}
-          {mode === 'login' ? (
+          {/* Fluxo 1: Tela específica de redefinição de senha (PASSWORD_RECOVERY) */}
+          {isPasswordRecovery ? (
+            (() => {
+              const validation = validateRecoveryPassword(resetPassword, resetConfirmPassword);
+              return (
+                <form onSubmit={handleResetPasswordSubmit} noValidate className="space-y-4 animate-in fade-in duration-150">
+                  {resetPasswordError && (
+                    <div className="p-3 rounded-xl bg-red-500/15 border border-red-500/30 text-red-400 text-xs flex items-start gap-2.5 animate-in fade-in">
+                      <AlertCircle className="w-4 h-4 shrink-0 text-red-400 mt-0.5" />
+                      <span className="leading-relaxed">{resetPasswordError}</span>
+                    </div>
+                  )}
+
+                  <div>
+                    <label className="text-xs font-medium text-[#8696a0] mb-1.5 block">
+                      Nova senha
+                    </label>
+                    <div
+                      className={`flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl border transition-colors ${
+                        darkMode
+                          ? 'bg-[#111b21] border-[#313d45] focus-within:border-[#00a884]'
+                          : 'bg-[#f7f9fa] border-[#d1d7db] focus-within:border-[#00a884]'
+                      }`}
+                    >
+                      <Lock className="w-4 h-4 text-[#8696a0] shrink-0" />
+                      <input
+                        type={showResetPassword ? 'text' : 'password'}
+                        required
+                        autoComplete="new-password"
+                        value={resetPassword}
+                        onChange={(e) => {
+                          setResetPassword(e.target.value);
+                          if (resetPasswordError) setResetPasswordError(null);
+                        }}
+                        placeholder="Mínimo de 6 caracteres"
+                        style={{ colorScheme: darkMode ? 'dark' : 'light' }}
+                        className={`w-full bg-transparent text-sm focus:outline-none placeholder:text-[#8696a0] ${
+                          darkMode ? 'login-autofill-dark text-[#e9edef]' : 'login-autofill-light text-[#111b21]'
+                        }`}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowResetPassword((prev) => !prev)}
+                        className={`p-0.5 cursor-pointer ${
+                          darkMode ? 'text-[#8696a0] hover:text-[#e9edef]' : 'text-[#54656f] hover:text-[#111b21]'
+                        }`}
+                        aria-label={showResetPassword ? 'Ocultar nova senha' : 'Visualizar nova senha'}
+                        title={showResetPassword ? 'Ocultar senha' : 'Visualizar senha'}
+                      >
+                        {showResetPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="text-xs font-medium text-[#8696a0] mb-1.5 block">
+                      Confirmar nova senha
+                    </label>
+                    <div
+                      className={`flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl border transition-colors ${
+                        darkMode
+                          ? 'bg-[#111b21] border-[#313d45] focus-within:border-[#00a884]'
+                          : 'bg-[#f7f9fa] border-[#d1d7db] focus-within:border-[#00a884]'
+                      }`}
+                    >
+                      <Lock className="w-4 h-4 text-[#8696a0] shrink-0" />
+                      <input
+                        type={showResetConfirmPassword ? 'text' : 'password'}
+                        required
+                        autoComplete="new-password"
+                        value={resetConfirmPassword}
+                        onChange={(e) => {
+                          setResetConfirmPassword(e.target.value);
+                          if (resetPasswordError) setResetPasswordError(null);
+                        }}
+                        placeholder="Repita a nova senha"
+                        style={{ colorScheme: darkMode ? 'dark' : 'light' }}
+                        className={`w-full bg-transparent text-sm focus:outline-none placeholder:text-[#8696a0] ${
+                          darkMode ? 'login-autofill-dark text-[#e9edef]' : 'login-autofill-light text-[#111b21]'
+                        }`}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowResetConfirmPassword((prev) => !prev)}
+                        className={`p-0.5 cursor-pointer ${
+                          darkMode ? 'text-[#8696a0] hover:text-[#e9edef]' : 'text-[#54656f] hover:text-[#111b21]'
+                        }`}
+                        aria-label={
+                          showResetConfirmPassword
+                            ? 'Ocultar confirmação de senha'
+                            : 'Visualizar confirmação de senha'
+                        }
+                        title={showResetConfirmPassword ? 'Ocultar senha' : 'Visualizar senha'}
+                      >
+                        {showResetConfirmPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Checklist de segurança compatível com política do Supabase */}
+                  <div
+                    className={`p-3 rounded-xl border text-[11px] space-y-1.5 ${
+                      darkMode ? 'bg-[#111b21]/70 border-[#313d45]' : 'bg-[#f7f9fa] border-[#e9edef]'
+                    }`}
+                  >
+                    <div
+                      className={`flex items-center gap-2 ${
+                        validation.hasMinLength ? 'text-[#00a884] font-medium' : 'text-[#8696a0]'
+                      }`}
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                      <span>Mínimo de 6 caracteres</span>
+                    </div>
+                    <div
+                      className={`flex items-center gap-2 ${
+                        validation.passwordsMatch ? 'text-[#00a884] font-medium' : 'text-[#8696a0]'
+                      }`}
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                      <span>As senhas coincidem</span>
+                    </div>
+                    <p className="text-[10px] text-[#8696a0] pl-5">
+                      Recomendado: combine letras, números e símbolos para maior proteção.
+                    </p>
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={isResettingPassword}
+                    className="w-full py-3 rounded-xl bg-[#00a884] hover:bg-[#009374] active:scale-[0.99] text-white font-semibold text-sm transition-all shadow-md flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
+                  >
+                    {isResettingPassword ? (
+                      <span className="flex items-center gap-2">
+                        <span className="w-4 h-4 border-2 border-white/40 border-t-white rounded-full animate-spin" />
+                        Redefinindo senha...
+                      </span>
+                    ) : (
+                      <>
+                        <KeyRound className="w-4 h-4" />
+                        Redefinir senha
+                      </>
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={isResettingPassword}
+                    onClick={handleCancelRecovery}
+                    className={`w-full py-2.5 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 ${
+                      darkMode
+                        ? 'border-[#313d45] bg-[#111b21] hover:bg-[#2a3942] text-[#aebac1]'
+                        : 'border-[#d1d7db] bg-[#f7f9fa] hover:bg-gray-200 text-[#54656f]'
+                    }`}
+                  >
+                    <ArrowLeft className="w-3.5 h-3.5" />
+                    Cancelar e voltar ao login
+                  </button>
+                </form>
+              );
+            })()
+          ) : mode === 'forgot_password' ? (
+            /* Fluxo 2: Solicitação de link de recuperação */
+            <form onSubmit={handleForgotPasswordSubmit} noValidate className="space-y-4 animate-in fade-in duration-150">
+              {recoveryLinkError && (
+                <div className="p-3 rounded-xl bg-amber-500/15 border border-amber-500/30 text-amber-400 text-xs flex items-start gap-2.5 animate-in fade-in">
+                  <AlertCircle className="w-4 h-4 shrink-0 text-amber-400 mt-0.5" />
+                  <span className="leading-relaxed">{recoveryLinkError}</span>
+                </div>
+              )}
+
+              {recoveryRequestError && (
+                <div className="p-3 rounded-xl bg-red-500/15 border border-red-500/30 text-red-400 text-xs flex items-start gap-2.5 animate-in fade-in">
+                  <AlertCircle className="w-4 h-4 shrink-0 text-red-400 mt-0.5" />
+                  <span className="leading-relaxed">{recoveryRequestError}</span>
+                </div>
+              )}
+
+              {recoveryEmailSent && (
+                <div
+                  className={`p-3.5 rounded-xl border text-xs flex items-start gap-2.5 animate-in fade-in ${
+                    darkMode
+                      ? 'bg-[#00a884]/15 border-[#00a884]/35 text-emerald-200'
+                      : 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                  }`}
+                >
+                  <CheckCircle2 className="w-4 h-4 shrink-0 text-[#00a884] mt-0.5" />
+                  <span className="leading-relaxed">
+                    Se este e-mail estiver cadastrado em nossa base, enviaremos em instantes um link para redefinir sua senha. Verifique também sua caixa de spam ou lixo eletrônico.
+                  </span>
+                </div>
+              )}
+
+              <div>
+                <label className="text-xs font-medium text-[#8696a0] mb-1.5 block">
+                  E-mail de Acesso
+                </label>
+                <div
+                  className={`flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl border transition-colors ${
+                    darkMode
+                      ? 'bg-[#111b21] border-[#313d45] focus-within:border-[#00a884]'
+                      : 'bg-[#f7f9fa] border-[#d1d7db] focus-within:border-[#00a884]'
+                  }`}
+                >
+                  <Mail className="w-4 h-4 text-[#8696a0] shrink-0" />
+                  <input
+                    type="email"
+                    required
+                    autoComplete="email"
+                    value={recoveryEmail}
+                    onChange={(e) => {
+                      setRecoveryEmail(e.target.value);
+                      if (recoveryRequestError) setRecoveryRequestError(null);
+                      if (recoveryLinkError) clearRecoveryLinkError();
+                    }}
+                    placeholder="seu.email@empresa.com.br"
+                    style={{ colorScheme: darkMode ? 'dark' : 'light' }}
+                    className={`w-full bg-transparent text-sm focus:outline-none placeholder:text-[#8696a0] ${
+                      darkMode ? 'login-autofill-dark text-[#e9edef]' : 'login-autofill-light text-[#111b21]'
+                    }`}
+                  />
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={isSendingRecovery}
+                className="w-full py-3 rounded-xl bg-[#00a884] hover:bg-[#009374] active:scale-[0.99] text-white font-semibold text-sm transition-all shadow-md flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
+              >
+                {isSendingRecovery ? (
+                  <span className="flex items-center gap-2">
+                    <span className="w-4 h-4 border-2 border-white/40 border-t-white rounded-full animate-spin" />
+                    Enviando link...
+                  </span>
+                ) : (
+                  <>
+                    Enviar link de recuperação
+                    <ArrowRight className="w-4 h-4" />
+                  </>
+                )}
+              </button>
+
+              <button
+                type="button"
+                disabled={isSendingRecovery}
+                onClick={handleBackToLogin}
+                className={`w-full py-2.5 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 ${
+                  darkMode
+                    ? 'border-[#313d45] bg-[#111b21] hover:bg-[#2a3942] text-[#aebac1]'
+                    : 'border-[#d1d7db] bg-[#f7f9fa] hover:bg-gray-200 text-[#54656f]'
+                }`}
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                Voltar ao login
+              </button>
+            </form>
+          ) : mode === 'login' ? (
             <form onSubmit={handleLoginSubmit} className="space-y-4">
+              {passwordResetNotice && (
+                <div
+                  className={`p-3 rounded-xl border text-xs flex items-start gap-2.5 animate-in fade-in ${
+                    darkMode
+                      ? 'bg-[#00a884]/15 border-[#00a884]/35 text-emerald-200'
+                      : 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                  }`}
+                >
+                  <CheckCircle2 className="w-4 h-4 shrink-0 text-[#00a884] mt-0.5" />
+                  <span className="leading-relaxed">{passwordResetNotice}</span>
+                </div>
+              )}
+
+              {recoveryLinkError && (
+                <div className="p-3 rounded-xl bg-amber-500/15 border border-amber-500/30 text-amber-400 text-xs flex items-start gap-2.5 animate-in fade-in">
+                  <AlertCircle className="w-4 h-4 shrink-0 text-amber-400 mt-0.5" />
+                  <div className="flex-1 space-y-1.5">
+                    <span className="block leading-relaxed">{recoveryLinkError}</span>
+                    <button
+                      type="button"
+                      onClick={openForgotPasswordView}
+                      className="text-[11px] font-semibold text-[#00a884] hover:underline cursor-pointer"
+                    >
+                      Solicitar novo link de recuperação →
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {loginError && (
                 <div className="p-3 rounded-xl bg-red-500/15 border border-red-500/30 text-red-400 text-xs flex items-center gap-2.5 animate-in fade-in">
                   <AlertCircle className="w-4 h-4 shrink-0 text-red-400" />
@@ -429,6 +857,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ darkMode = true }) => 
                     onChange={(e) => {
                       setEmail(e.target.value);
                       if (loginError) setLoginError(null);
+                      if (passwordResetNotice) clearPasswordResetNotice();
                     }}
                     placeholder="seu.email@empresa.com.br"
                     style={{ colorScheme: darkMode ? 'dark' : 'light' }}
@@ -469,7 +898,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ darkMode = true }) => 
                   <button
                     type="button"
                     onClick={() => setShowPassword(!showPassword)}
-                    className="text-[#8696a0] hover:text-[#e9edef] p-0.5"
+                    className="text-[#8696a0] hover:text-[#e9edef] p-0.5 cursor-pointer"
                     title={showPassword ? 'Ocultar senha' : 'Ver senha'}
                   >
                     {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
@@ -478,7 +907,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ darkMode = true }) => 
               </div>
 
               <div className="flex items-center justify-between text-xs pt-1">
-                <label className="flex items-center gap-2 cursor-pointer text-[#8696a0] hover:text-white select-none">
+                <label
+                  className={`flex items-center gap-2 cursor-pointer select-none ${
+                    darkMode ? 'text-[#8696a0] hover:text-white' : 'text-[#54656f] hover:text-[#111b21]'
+                  }`}
+                >
                   <input
                     type="checkbox"
                     checked={rememberMe}
@@ -489,10 +922,10 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ darkMode = true }) => 
                 </label>
                 <button
                   type="button"
-                  onClick={() => alert('Para redefinir sua senha, solicite suporte ao administrador da sua conta.')}
-                  className="text-[#00a884] hover:underline"
+                  onClick={openForgotPasswordView}
+                  className="text-[#00a884] hover:underline font-medium cursor-pointer"
                 >
-                  Esqueceu a senha?
+                  Esqueceu sua senha?
                 </button>
               </div>
 

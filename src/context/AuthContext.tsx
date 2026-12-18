@@ -2,6 +2,18 @@ import React, { createContext, useContext, useState, useEffect, useRef, useCallb
 import type { Session } from '@supabase/supabase-js';
 import { Account, AuthUser } from '../types';
 import { supabase, isSupabaseConfigured, ensureSupabaseConfig } from '../lib/supabase';
+import {
+  PASSWORD_RECOVERY_REDIRECT_URL,
+  captureInitialAuthRedirectState,
+  cleanAuthUrlParams,
+  hasPasswordRecoveryPendingFlag,
+  isExpiredSessionRecoveryError,
+  isValidRecoveryEmail,
+  mapAuthRecoveryErrorToMessage,
+  setPasswordRecoveryPendingFlag,
+} from '../lib/authRecovery';
+
+const INITIAL_AUTH_REDIRECT = captureInitialAuthRedirectState();
 
 interface AuthContextType {
   user: AuthUser | null;
@@ -9,8 +21,18 @@ interface AuthContextType {
   availableAccounts: Account[];
   isAuthenticated: boolean;
   isAuthLoading: boolean;
+  isPasswordRecovery: boolean;
+  recoveryLinkError: string | null;
+  passwordResetNotice: string | null;
+  clearRecoveryLinkError: () => void;
+  clearPasswordResetNotice: () => void;
   login: (email: string, password?: string, targetAccountId?: string) => Promise<{ success: boolean; error?: string }>;
   logout: () => Promise<void> | void;
+  requestPasswordReset: (email: string) => Promise<{ success: boolean; error?: string }>;
+  completePasswordRecovery: (
+    newPassword: string
+  ) => Promise<{ success: boolean; error?: string; isExpiredSession?: boolean }>;
+  cancelPasswordRecovery: () => Promise<void>;
   switchAccount: (accountId: string) => void;
   registerAccount: (
     accountName: string,
@@ -133,8 +155,19 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [currentAccount, setCurrentAccount] = useState<Account>(UNLINKED_ACCOUNT);
   const [availableAccounts, setAvailableAccounts] = useState<Account[]>([]);
   const [isAuthLoading, setIsAuthLoading] = useState<boolean>(true);
+  const [isPasswordRecovery, setIsPasswordRecovery] = useState<boolean>(false);
+  const [recoveryLinkError, setRecoveryLinkError] = useState<string | null>(
+    INITIAL_AUTH_REDIRECT.hasAuthError ? INITIAL_AUTH_REDIRECT.friendlyErrorMessage : null
+  );
+  const [passwordResetNotice, setPasswordResetNotice] = useState<string | null>(null);
 
   const isRegisteringRef = useRef<boolean>(false);
+  const isPasswordRecoveryRef = useRef<boolean>(
+    !INITIAL_AUTH_REDIRECT.hasAuthError &&
+      (INITIAL_AUTH_REDIRECT.isRecoveryUrl || hasPasswordRecoveryPendingFlag())
+  );
+  const isCompletingRecoveryRef = useRef<boolean>(false);
+  const handledTokenHashRef = useRef<boolean>(false);
   const sessionEpochRef = useRef<number>(0);
   const activeUserIdRef = useRef<string | null>(null);
   const hasLoadedLinksRef = useRef<boolean>(false);
@@ -142,6 +175,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const currentAccountIdRef = useRef<string>(currentAccount.id);
   currentAccountIdRef.current = currentAccount.id;
+
+  const clearRecoveryLinkError = useCallback(() => {
+    setRecoveryLinkError(null);
+  }, []);
+
+  const clearPasswordResetNotice = useCallback(() => {
+    setPasswordResetNotice(null);
+  }, []);
 
   const hydrateFromSession = useCallback(
     async (
@@ -361,7 +402,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     []
   );
 
-  // Inicialização da sessão única via Supabase Auth + listener onAuthStateChange sem deadlocks
+  // Inicialização da sessão única via Supabase Auth + suporte a PASSWORD_RECOVERY sem condições de corrida
   useEffect(() => {
     let isMounted = true;
     let authSubscription: { unsubscribe: () => void } | null = null;
@@ -373,62 +414,191 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
       pendingTimer = setTimeout(() => {
         if (!isMounted || isRegisteringRef.current) return;
+        if (isPasswordRecoveryRef.current || isCompletingRecoveryRef.current) return;
         void hydrateFromSession(session, { force });
       }, 0);
     };
 
-    const initAuth = async () => {
-      try {
-        await ensureSupabaseConfig();
+    const enterPasswordRecoveryMode = (session: Session | null) => {
+      if (!isMounted) return;
+      if (pendingTimer) {
+        clearTimeout(pendingTimer);
+        pendingTimer = null;
+      }
+
+      if (!session?.access_token) {
+        isPasswordRecoveryRef.current = false;
+        setPasswordRecoveryPendingFlag(false);
+        setIsPasswordRecovery(false);
+        setRecoveryLinkError(
+          'Este link de recuperação expirou, é inválido ou já foi utilizado. Solicite um novo link para redefinir sua senha.'
+        );
+        void hydrateFromSession(null, { force: true });
+        return;
+      }
+
+      sessionEpochRef.current += 1;
+      hydrationInFlightRef.current = null;
+      activeUserIdRef.current = null;
+      hasLoadedLinksRef.current = false;
+      isPasswordRecoveryRef.current = true;
+      setPasswordRecoveryPendingFlag(true);
+      setUser(null);
+      setAvailableAccounts([]);
+      setCurrentAccount(UNLINKED_ACCOUNT);
+      setRecoveryLinkError(null);
+      setPasswordResetNotice(null);
+      setIsPasswordRecovery(true);
+      setIsAuthLoading(false);
+    };
+
+    const attachAuthListener = () => {
+      const { data: authListener } = supabase.auth.onAuthStateChange((event, session) => {
         if (!isMounted) return;
 
-        if (!isSupabaseConfigured) {
-          clearLegacyAndAuthStorage(false);
-          setUser(null);
-          setAvailableAccounts([]);
-          setCurrentAccount(UNLINKED_ACCOUNT);
-          setIsAuthLoading(false);
+        if (event === 'PASSWORD_RECOVERY') {
+          enterPasswordRecoveryMode(session);
           return;
         }
 
-        const { data: authListener } = supabase.auth.onAuthStateChange((event, session) => {
+        if (event === 'SIGNED_OUT') {
+          if (pendingTimer) clearTimeout(pendingTimer);
+          if (!isCompletingRecoveryRef.current) {
+            isPasswordRecoveryRef.current = false;
+            setPasswordRecoveryPendingFlag(false);
+            setIsPasswordRecovery(false);
+          }
+          scheduleHydration(null, true);
+          return;
+        }
+
+        if (isRegisteringRef.current) {
+          return;
+        }
+
+        // Durante fluxo de recuperação de senha, nunca libera navegação normal pelo workspace
+        if (isPasswordRecoveryRef.current || isCompletingRecoveryRef.current) {
+          return;
+        }
+
+        // INITIAL_SESSION é tratada explicitamente abaixo via getSession()
+        if (event === 'INITIAL_SESSION') {
+          return;
+        }
+
+        if (event === 'SIGNED_IN' || event === 'USER_UPDATED') {
+          scheduleHydration(session);
+          return;
+        }
+
+        if (event === 'TOKEN_REFRESHED') {
+          if (
+            session?.user?.id &&
+            activeUserIdRef.current === session.user.id &&
+            hasLoadedLinksRef.current
+          ) {
+            return;
+          }
+          scheduleHydration(session);
+        }
+      });
+      authSubscription = authListener?.subscription ?? null;
+    };
+
+    const initAuth = async () => {
+      try {
+        if (isSupabaseConfigured) {
+          attachAuthListener();
+        } else {
+          await ensureSupabaseConfig();
+          if (!isMounted) return;
+          if (!isSupabaseConfigured) {
+            clearLegacyAndAuthStorage(false);
+            setUser(null);
+            setAvailableAccounts([]);
+            setCurrentAccount(UNLINKED_ACCOUNT);
+            setIsAuthLoading(false);
+            return;
+          }
+          attachAuthListener();
+        }
+
+        // Suporte adicional a links com ?token_hash=...&type=recovery (templates customizados)
+        if (
+          INITIAL_AUTH_REDIRECT.tokenHash &&
+          INITIAL_AUTH_REDIRECT.isRecoveryUrl &&
+          !handledTokenHashRef.current
+        ) {
+          handledTokenHashRef.current = true;
+          const { data: otpData, error: otpError } = await supabase.auth.verifyOtp({
+            token_hash: INITIAL_AUTH_REDIRECT.tokenHash,
+            type: 'recovery',
+          });
           if (!isMounted) return;
 
-          if (event === 'SIGNED_OUT') {
-            if (pendingTimer) clearTimeout(pendingTimer);
-            scheduleHydration(null, true);
+          if (otpError || !otpData?.session?.access_token) {
+            isPasswordRecoveryRef.current = false;
+            setPasswordRecoveryPendingFlag(false);
+            setIsPasswordRecovery(false);
+            setRecoveryLinkError(
+              mapAuthRecoveryErrorToMessage({
+                code: (otpError as any)?.code,
+                message: otpError?.message,
+              })
+            );
+            await hydrateFromSession(null, { force: true });
             return;
           }
 
-          if (isRegisteringRef.current) {
-            return;
-          }
+          enterPasswordRecoveryMode(otpData.session);
+          return;
+        }
 
-          // INITIAL_SESSION é tratada explicitamente abaixo via getSession()
-          if (event === 'INITIAL_SESSION') {
-            return;
+        // Link expirado, inválido ou com erro retornado na URL pelo Supabase Auth
+        if (INITIAL_AUTH_REDIRECT.hasAuthError) {
+          isPasswordRecoveryRef.current = false;
+          setPasswordRecoveryPendingFlag(false);
+          setIsPasswordRecovery(false);
+          setRecoveryLinkError(
+            INITIAL_AUTH_REDIRECT.friendlyErrorMessage ||
+              'Este link de recuperação expirou, é inválido ou já foi utilizado. Solicite um novo link para redefinir sua senha.'
+          );
+          const { data: existingData } = await supabase.auth.getSession();
+          if (!isMounted) return;
+          if (!existingData?.session?.access_token) {
+            await hydrateFromSession(null, { force: true });
+          } else {
+            await hydrateFromSession(existingData.session);
           }
-
-          if (event === 'SIGNED_IN' || event === 'USER_UPDATED') {
-            scheduleHydration(session);
-            return;
-          }
-
-          if (event === 'TOKEN_REFRESHED') {
-            if (
-              session?.user?.id &&
-              activeUserIdRef.current === session.user.id &&
-              hasLoadedLinksRef.current
-            ) {
-              return;
-            }
-            scheduleHydration(session);
-          }
-        });
-        authSubscription = authListener?.subscription ?? null;
+          return;
+        }
 
         const { data: sessionData, error: sessionError } = await supabase.auth.getSession();
         if (!isMounted) return;
+
+        const shouldEnforceRecovery =
+          isPasswordRecoveryRef.current ||
+          INITIAL_AUTH_REDIRECT.isRecoveryUrl ||
+          hasPasswordRecoveryPendingFlag();
+
+        if (shouldEnforceRecovery) {
+          if (sessionError || !sessionData?.session?.access_token) {
+            isPasswordRecoveryRef.current = false;
+            setPasswordRecoveryPendingFlag(false);
+            setIsPasswordRecovery(false);
+            if (INITIAL_AUTH_REDIRECT.isRecoveryUrl) {
+              setRecoveryLinkError(
+                'Este link de recuperação expirou, é inválido ou já foi utilizado. Solicite um novo link para redefinir sua senha.'
+              );
+            }
+            await hydrateFromSession(null, { force: true });
+            return;
+          }
+
+          cleanAuthUrlParams();
+          enterPasswordRecoveryMode(sessionData.session);
+          return;
+        }
 
         if (sessionError || !sessionData?.session?.access_token) {
           await hydrateFromSession(null, { force: true });
@@ -494,6 +664,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         };
       }
 
+      isPasswordRecoveryRef.current = false;
+      setPasswordRecoveryPendingFlag(false);
+      setIsPasswordRecovery(false);
+      setRecoveryLinkError(null);
+      setPasswordResetNotice(null);
+
       await hydrateFromSession(authData.session, {
         force: true,
         preferredAccountId: targetAccountId,
@@ -509,12 +685,237 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
+  // Solicitação de link de recuperação via Supabase Auth nativo (sem enumeração de usuários)
+  const requestPasswordReset = async (
+    email: string
+  ): Promise<{ success: boolean; error?: string }> => {
+    const cleanEmail = email.trim().toLowerCase();
+    if (!isValidRecoveryEmail(cleanEmail)) {
+      return {
+        success: false,
+        error: 'Informe um endereço de e-mail válido.',
+      };
+    }
+
+    try {
+      await ensureSupabaseConfig();
+      if (!isSupabaseConfigured) {
+        return {
+          success: false,
+          error: 'Serviço de autenticação não configurado no cliente.',
+        };
+      }
+
+      const { error: resetError } = await supabase.auth.resetPasswordForEmail(cleanEmail, {
+        redirectTo: PASSWORD_RECOVERY_REDIRECT_URL,
+      });
+
+      if (resetError) {
+        const msgLower = (resetError.message || '').toLowerCase();
+        const status = (resetError as any)?.status;
+        const code = ((resetError as any)?.code || '').toLowerCase();
+
+        if (
+          status === 429 ||
+          code === 'over_email_send_rate_limit' ||
+          code === 'over_request_rate_limit' ||
+          msgLower.includes('rate limit') ||
+          msgLower.includes('security purposes')
+        ) {
+          return {
+            success: false,
+            error: 'Muitas solicitações em sequência. Aguarde alguns instantes e tente novamente.',
+          };
+        }
+
+        if (msgLower.includes('failed to fetch') || msgLower.includes('network')) {
+          return {
+            success: false,
+            error: 'Não foi possível conectar ao servidor. Verifique sua conexão e tente novamente.',
+          };
+        }
+
+        // Nunca revela se o e-mail está ou não cadastrado em outros retornos do provedor
+        return { success: true };
+      }
+
+      return { success: true };
+    } catch (err: any) {
+      const msgLower = (err?.message || '').toLowerCase();
+      if (msgLower.includes('failed to fetch') || msgLower.includes('network')) {
+        return {
+          success: false,
+          error: 'Não foi possível conectar ao servidor. Verifique sua conexão e tente novamente.',
+        };
+      }
+      return {
+        success: false,
+        error: 'Não foi possível enviar a solicitação agora. Tente novamente em instantes.',
+      };
+    }
+  };
+
+  // Redefinição da senha após validar a sessão de recuperação
+  const completePasswordRecovery = async (
+    newPassword: string
+  ): Promise<{ success: boolean; error?: string; isExpiredSession?: boolean }> => {
+    isCompletingRecoveryRef.current = true;
+    try {
+      await ensureSupabaseConfig();
+      if (!isSupabaseConfigured) {
+        return {
+          success: false,
+          error: 'Serviço de autenticação não configurado no cliente.',
+        };
+      }
+
+      // 1. Valida sessão de recuperação ativa antes de chamar updateUser
+      const { data: sessionData, error: sessionErr } = await supabase.auth.getSession();
+      if (sessionErr || !sessionData?.session?.access_token) {
+        isPasswordRecoveryRef.current = false;
+        setPasswordRecoveryPendingFlag(false);
+        setIsPasswordRecovery(false);
+        setRecoveryLinkError(
+          'Sua sessão de recuperação expirou ou já foi utilizada. Solicite um novo link para redefinir sua senha.'
+        );
+        return {
+          success: false,
+          isExpiredSession: true,
+          error: 'Sessão de recuperação inválida ou expirada.',
+        };
+      }
+
+      const { data: userCheck, error: userCheckErr } = await supabase.auth.getUser();
+      if (userCheckErr || !userCheck?.user?.id) {
+        isPasswordRecoveryRef.current = false;
+        setPasswordRecoveryPendingFlag(false);
+        setIsPasswordRecovery(false);
+        try {
+          await supabase.auth.signOut({ scope: 'local' });
+        } catch {
+          // Ignora falha ao limpar sessão expirada
+        }
+        setRecoveryLinkError(
+          'Este link de recuperação expirou ou já foi utilizado. Solicite um novo link para redefinir sua senha.'
+        );
+        return {
+          success: false,
+          isExpiredSession: true,
+          error: 'Sessão de recuperação expirada.',
+        };
+      }
+
+      // 2. Atualiza a senha no Supabase Auth
+      const { error: updateError } = await supabase.auth.updateUser({
+        password: newPassword,
+      });
+
+      if (updateError) {
+        const errCode = (updateError as any)?.code;
+        const errReasons = (updateError as any)?.reasons;
+        if (isExpiredSessionRecoveryError({ code: errCode, message: updateError.message })) {
+          isPasswordRecoveryRef.current = false;
+          setPasswordRecoveryPendingFlag(false);
+          setIsPasswordRecovery(false);
+          try {
+            await supabase.auth.signOut({ scope: 'local' });
+          } catch {
+            // Ignora falha ao limpar sessão expirada
+          }
+          setRecoveryLinkError(
+            'Este link de recuperação expirou ou já foi utilizado. Solicite um novo link para redefinir sua senha.'
+          );
+          return {
+            success: false,
+            isExpiredSession: true,
+            error: mapAuthRecoveryErrorToMessage({ code: errCode, message: updateError.message }),
+          };
+        }
+
+        return {
+          success: false,
+          error: mapAuthRecoveryErrorToMessage({
+            code: errCode,
+            message: updateError.message,
+            reasons: errReasons,
+          }),
+        };
+      }
+
+      // 3. Encerra a sessão local de recuperação e direciona para o login com a nova senha
+      sessionEpochRef.current += 1;
+      hydrationInFlightRef.current = null;
+      activeUserIdRef.current = null;
+      hasLoadedLinksRef.current = false;
+      isPasswordRecoveryRef.current = false;
+      setPasswordRecoveryPendingFlag(false);
+      setIsPasswordRecovery(false);
+      setRecoveryLinkError(null);
+      setUser(null);
+      setAvailableAccounts([]);
+      setCurrentAccount(UNLINKED_ACCOUNT);
+      setIsAuthLoading(false);
+      clearLegacyAndAuthStorage(false);
+
+      try {
+        await supabase.auth.signOut({ scope: 'local' });
+      } catch (signOutErr) {
+        console.warn('Aviso ao encerrar sessão local após redefinição de senha:', signOutErr);
+      }
+
+      setPasswordResetNotice(
+        'Senha redefinida com sucesso! Entre agora utilizando sua nova senha.'
+      );
+
+      return { success: true };
+    } catch {
+      return {
+        success: false,
+        error: 'Não foi possível redefinir a senha no momento. Tente novamente.',
+      };
+    } finally {
+      isCompletingRecoveryRef.current = false;
+    }
+  };
+
+  // Cancela o fluxo de recuperação e limpa a sessão temporária local
+  const cancelPasswordRecovery = async () => {
+    isCompletingRecoveryRef.current = true;
+    try {
+      sessionEpochRef.current += 1;
+      hydrationInFlightRef.current = null;
+      activeUserIdRef.current = null;
+      hasLoadedLinksRef.current = false;
+      isPasswordRecoveryRef.current = false;
+      setPasswordRecoveryPendingFlag(false);
+      setIsPasswordRecovery(false);
+      setRecoveryLinkError(null);
+      setUser(null);
+      setAvailableAccounts([]);
+      setCurrentAccount(UNLINKED_ACCOUNT);
+      setIsAuthLoading(false);
+      clearLegacyAndAuthStorage(false);
+
+      await ensureSupabaseConfig();
+      if (isSupabaseConfigured) {
+        await supabase.auth.signOut({ scope: 'local' });
+      }
+    } catch (err) {
+      console.warn('Aviso ao cancelar fluxo de recuperação:', err);
+    } finally {
+      isCompletingRecoveryRef.current = false;
+    }
+  };
+
   // Logout real no Supabase Auth (escopo local) + limpeza integral de estado e caches
   const logout = async () => {
     sessionEpochRef.current += 1;
     hydrationInFlightRef.current = null;
     activeUserIdRef.current = null;
     hasLoadedLinksRef.current = false;
+    isPasswordRecoveryRef.current = false;
+    setPasswordRecoveryPendingFlag(false);
+    setIsPasswordRecovery(false);
 
     setUser(null);
     setAvailableAccounts([]);
@@ -911,8 +1312,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         availableAccounts,
         isAuthenticated: Boolean(user?.id),
         isAuthLoading,
+        isPasswordRecovery,
+        recoveryLinkError,
+        passwordResetNotice,
+        clearRecoveryLinkError,
+        clearPasswordResetNotice,
         login,
         logout,
+        requestPasswordReset,
+        completePasswordRecovery,
+        cancelPasswordRecovery,
         switchAccount,
         registerAccount,
         updateUserProfile,

@@ -56,6 +56,9 @@ interface RightPanelProps {
   onUpdateContactName?: (name: string) => void;
   onCreateCustomTag?: (name: string, color?: string) => Tag;
   leadAdReferral?: SanitizedMetaAdReferral | null;
+  linkedOpenDeal?: { id: string; title: string; dealValue?: number } | null;
+  onCreateDealFromChat?: () => void;
+  onOpenExistingDealInCRM?: (dealId: string) => void;
 }
 
 export const PRESET_TAG_COLORS = [
@@ -89,6 +92,9 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   onUpdateContactName,
   onCreateCustomTag,
   leadAdReferral = null,
+  linkedOpenDeal = null,
+  onCreateDealFromChat,
+  onOpenExistingDealInCRM,
 }) => {
   const [newNoteText, setNewNoteText] = useState('');
   const [dealValInput, setDealValInput] = useState(contact.crm.dealValue?.toString() || '');
@@ -526,6 +532,37 @@ export const RightPanel: React.FC<RightPanelProps> = ({
               />
             </div>
           </div>
+
+          {/* Integração direta com o módulo CRM — Funil de Vendas */}
+          {(linkedOpenDeal || onCreateDealFromChat) && (
+            <div className="mt-3 pt-3 border-t border-gray-700/30">
+              {linkedOpenDeal && onOpenExistingDealInCRM ? (
+                <button
+                  type="button"
+                  id="btn-right-panel-open-crm-deal"
+                  onClick={() => onOpenExistingDealInCRM(linkedOpenDeal.id)}
+                  className={`w-full py-2 px-3 rounded-lg border text-xs font-semibold flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                    darkMode
+                      ? 'bg-[#111b21] border-[#00a884]/40 text-[#00a884] hover:bg-[#182229]'
+                      : 'bg-emerald-50/70 border-[#00a884]/40 text-[#008f6f] hover:bg-emerald-50'
+                  }`}
+                >
+                  <span className="truncate">Abrir oportunidade: {linkedOpenDeal.title}</span>
+                  <ChevronRight className="w-3.5 h-3.5 shrink-0" />
+                </button>
+              ) : onCreateDealFromChat ? (
+                <button
+                  type="button"
+                  id="btn-right-panel-create-crm-deal"
+                  onClick={onCreateDealFromChat}
+                  className="w-full py-2 px-3 rounded-lg bg-[#00a884] hover:bg-[#02906f] text-white text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Criar oportunidade no Funil</span>
+                </button>
+              ) : null}
+            </div>
+          )}
         </div>
 
         {/* Tags / Etiquetas (tags text[]) */}

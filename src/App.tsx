@@ -23,7 +23,10 @@ import { useSubscriptionStatus } from './hooks/useSubscriptionStatus';
 import { useQuickReplies } from './hooks/useQuickReplies';
 import { useConversationAdReferral } from './hooks/useConversationAdReferral';
 import { QuickRepliesManagerModal } from './components/QuickRepliesManagerModal';
-import { ChannelType, Tag, ToolsSection } from './types';
+import { CRMView } from './components/crm/CRMView';
+import { CRMDealModal } from './components/crm/CRMDealModal';
+import { useCRM } from './hooks/useCRM';
+import { ChannelType, CRMCreateDealDraft, CRMDeal, Tag, ToolsSection } from './types';
 import { INITIAL_TAGS } from './data/mockData';
 import { supabase, isSupabaseConfigured, ensureSupabaseConfig } from './lib/supabase';
 
@@ -33,6 +36,7 @@ function AppContent() {
   const {
     isAuthenticated,
     isAuthLoading,
+    isPasswordRecovery,
     currentAccount,
     user,
     availableAccounts,
@@ -62,8 +66,8 @@ function AppContent() {
     );
   }
 
-  // 2. Sem sessão autenticada válida: exibe LoginScreen
-  if (!isAuthenticated || !user?.id) {
+  // 2. Em fluxo de recuperação de senha ou sem sessão autenticada válida: exibe LoginScreen (sem liberar o painel)
+  if (isPasswordRecovery || !isAuthenticated || !user?.id) {
     return <LoginScreen darkMode={darkMode} />;
   }
 
@@ -218,6 +222,13 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
   const [isNewChatModalOpen, setIsNewChatModalOpen] = useState(false);
   const [isCallsNoticeOpen, setIsCallsNoticeOpen] = useState(false);
   const [isAIBrainOpen, setIsAIBrainOpen] = useState(false);
+  const [crmSettingsTrigger, setCrmSettingsTrigger] = useState(0);
+  const [crmInitialOpenDealId, setCrmInitialOpenDealId] = useState<string | null>(null);
+  const [chatDealModalState, setChatDealModalState] = useState<{
+    isOpen: boolean;
+    draft: CRMCreateDealDraft | null;
+  }>({ isOpen: false, draft: null });
+  const [rightPanelLinkedDeal, setRightPanelLinkedDeal] = useState<CRMDeal | null>(null);
   const [isAIActiveGlobal, setIsAIActiveGlobal] = useState<boolean>(() => {
     const saved = localStorage.getItem('chatsapp_ai_global_active');
     return saved !== null ? saved === 'true' : true;
@@ -478,6 +489,42 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
     enabled: Boolean(selectedConversation && isRightPanelOpen),
   });
 
+  const crm = useCRM({
+    currentAccountId: currentAccount?.id || '',
+    user,
+    availableAccounts,
+    connectedChannels,
+    enabled:
+      activeRailTab === 'crm' ||
+      activeRailTab === 'settings' ||
+      chatDealModalState.isOpen,
+  });
+
+  // Verifica se o contato da conversa aberta já possui uma oportunidade em aberto para exibir atalho no RightPanel
+  useEffect(() => {
+    const convAccountId =
+      selectedConversation?.accountId || selectedConversation?.contact?.accountId || '';
+    const contactId = selectedConversation?.contact?.id || '';
+    if (!isRightPanelOpen || !selectedConversation || !convAccountId || !contactId) {
+      setRightPanelLinkedDeal(null);
+      return;
+    }
+
+    let cancelled = false;
+    crm
+      .findOpenDealByContactInCurrentScope(convAccountId, contactId)
+      .then((found) => {
+        if (!cancelled) setRightPanelLinkedDeal(found);
+      })
+      .catch(() => {
+        if (!cancelled) setRightPanelLinkedDeal(null);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isRightPanelOpen, selectedConversation?.id, selectedConversation?.contact?.id]);
+
   // Sistema de Notificações Visuais Flutuantes In-App (WhatsApp Web Style)
   const [inAppNotification, setInAppNotification] = useState<{
     id: string;
@@ -729,6 +776,32 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
     setIsRightPanelOpen((prev) => !prev);
   };
 
+  const handleOpenCRMModule = () => {
+    setActiveRailTab('crm');
+    setSelectedId(null);
+    setIsRightPanelOpen(false);
+  };
+
+  const handleOpenCRMFunnelSettings = () => {
+    setActiveRailTab('crm');
+    setSelectedId(null);
+    setIsRightPanelOpen(false);
+    setCrmSettingsTrigger((prev) => prev + 1);
+  };
+
+  const handleOpenConversationFromCRM = (conversationId: string) => {
+    setActiveRailTab('chats');
+    setIsRightPanelOpen(false);
+    handleSelectConversation(conversationId);
+  };
+
+  const isCRMAdminForCurrentScope = Boolean(
+    crm.isAdminForCurrentPipeline ||
+      (currentAccount?.id &&
+        currentAccount.id !== 'all' &&
+        crm.isAdminForAccount(currentAccount.id))
+  );
+
   return (
     <div
       className={`h-screen h-[100dvh] max-h-[100dvh] w-screen overflow-hidden flex flex-col ${
@@ -756,6 +829,10 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
                   setToolsInitialSection('overview');
                   setToolsSectionTrigger((prev) => prev + 1);
                 }
+                if (tab === 'crm') {
+                  setSelectedId(null);
+                  setIsRightPanelOpen(false);
+                }
                 setActiveRailTab(tab);
               }}
               unreadChatsCount={totalUnreadCount}
@@ -765,8 +842,8 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
                 setActiveRailTab('brain');
               }}
               isAIActive={isAIActiveGlobal}
-              onToggleCRM={handleToggleCRM}
-              isCRMOpen={isRightPanelOpen}
+              onToggleCRM={handleOpenCRMModule}
+              isCRMOpen={activeRailTab === 'crm'}
               darkMode={darkMode}
               userName={user?.name}
               userAvatar={user?.avatarUrl}
@@ -776,6 +853,47 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
           </div>
         )}
 
+        {activeRailTab === 'crm' ? (
+          <CRMView
+            darkMode={darkMode}
+            isMobile={isMobile}
+            currentAccount={currentAccount}
+            availableAccounts={availableAccounts}
+            pipelines={crm.pipelines}
+            selectedPipeline={crm.selectedPipeline}
+            stages={crm.stages}
+            deals={crm.deals}
+            agents={crm.agents}
+            channels={crm.channels}
+            isLoading={crm.isLoading}
+            error={crm.error}
+            actionError={crm.actionError}
+            pendingDealIds={crm.pendingDealIds}
+            isAdminForCurrentPipeline={crm.isAdminForCurrentPipeline}
+            onClearActionError={crm.clearActionError}
+            onBackToChats={() => setActiveRailTab('chats')}
+            onSelectPipeline={crm.selectPipeline}
+            onRefresh={crm.refresh}
+            onOpenConversation={handleOpenConversationFromCRM}
+            searchContactsForAccount={crm.searchContactsForAccount}
+            loadAccountCreationContext={crm.loadAccountCreationContext}
+            loadConversationsForContact={crm.loadConversationsForContact}
+            createDeal={crm.createDeal}
+            moveDealStage={crm.moveDealStage}
+            updateDeal={crm.updateDeal}
+            loadDealDetailsData={crm.loadDealDetailsData}
+            addDealNote={crm.addDealNote}
+            renamePipeline={crm.renamePipeline}
+            updateStageSettings={crm.updateStageSettings}
+            reorderStages={crm.reorderStages}
+            createStage={crm.createStage}
+            openDealByIdInWorkspace={crm.openDealByIdInWorkspace}
+            initialOpenSettingsTrigger={crmSettingsTrigger}
+            initialOpenDealId={crmInitialOpenDealId}
+            onConsumeInitialDealId={() => setCrmInitialOpenDealId(null)}
+          />
+        ) : (
+          <>
         {/* Left Sidebar: Conversations list / Conexões / Ferramentas / Settings */}
         <div
           className={`${
@@ -825,7 +943,9 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
               darkMode={darkMode}
               onToggleDarkMode={() => setDarkMode(!darkMode)}
               onBackToChats={() => setActiveRailTab('chats')}
-              onOpenCRM={handleToggleCRM}
+              onOpenCRM={handleOpenCRMModule}
+              onOpenCRMSettings={handleOpenCRMFunnelSettings}
+              isCRMAdmin={isCRMAdminForCurrentScope}
               currentAccount={currentAccount}
               user={user}
               availableAccounts={availableAccounts}
@@ -889,7 +1009,7 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
               isSettingsOpen={(activeRailTab as string) === 'settings'}
               onOpenChannels={() => setActiveRailTab('connections')}
               onOpenProfile={() => setIsProfileOpen(true)}
-              onOpenCRM={handleToggleCRM}
+              onOpenCRM={handleOpenCRMModule}
               onMarkAllAsRead={markAllAsRead}
               onLockApp={() => setIsAppLocked(true)}
               onDeleteConversation={deleteConversation}
@@ -999,8 +1119,40 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
               darkMode={darkMode}
               onUpdateContactName={(newName) => updateContact(selectedConversation.id, { name: newName })}
               leadAdReferral={leadAdReferral}
+              linkedOpenDeal={
+                rightPanelLinkedDeal
+                  ? {
+                      id: rightPanelLinkedDeal.id,
+                      title: rightPanelLinkedDeal.title,
+                      dealValue: rightPanelLinkedDeal.dealValue,
+                    }
+                  : null
+              }
+              onCreateDealFromChat={() => {
+                const resolvedAccountId =
+                  selectedConversation.accountId ||
+                  selectedConversation.contact.accountId ||
+                  (currentAccount?.id !== 'all' ? currentAccount?.id : undefined);
+                setChatDealModalState({
+                  isOpen: true,
+                  draft: {
+                    accountId: resolvedAccountId,
+                    contactId: selectedConversation.contact.id,
+                    contactName: selectedConversation.contact.name,
+                    channelId: selectedConversation.channelId || selectedConversation.contact.channelId,
+                    conversationId: selectedConversation.id,
+                    title: `Oportunidade — ${selectedConversation.contact.name}`,
+                  },
+                });
+              }}
+              onOpenExistingDealInCRM={(dealId) => {
+                setCrmInitialOpenDealId(dealId);
+                handleOpenCRMModule();
+              }}
             />
           </div>
+        )}
+          </>
         )}
       </div>
 
@@ -1093,6 +1245,28 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
         onUpdateQuickReply={updateQuickReply}
         onToggleQuickReplyActive={toggleQuickReplyActive}
         onDeleteQuickReply={deleteQuickReply}
+      />
+
+      {/* Modal de criação de oportunidade a partir do painel da conversa (RightPanel) */}
+      <CRMDealModal
+        isOpen={chatDealModalState.isOpen}
+        darkMode={darkMode}
+        currentAccountId={currentAccount?.id || ''}
+        availableAccounts={availableAccounts}
+        draft={chatDealModalState.draft}
+        onClose={() => setChatDealModalState({ isOpen: false, draft: null })}
+        searchContactsForAccount={crm.searchContactsForAccount}
+        loadAccountCreationContext={crm.loadAccountCreationContext}
+        loadConversationsForContact={crm.loadConversationsForContact}
+        createDeal={crm.createDeal}
+        onOpenExistingDeal={(existingDeal) => {
+          setChatDealModalState({ isOpen: false, draft: null });
+          setCrmInitialOpenDealId(existingDeal.id);
+          handleOpenCRMModule();
+        }}
+        onDealCreated={(createdDeal) => {
+          setRightPanelLinkedDeal(createdDeal);
+        }}
       />
 
       {/* Floating In-App New Message Notification Popup (Posicionado na parte inferior sem bloquear a barra de digitação) */}

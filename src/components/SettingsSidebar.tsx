@@ -25,6 +25,9 @@ import {
   MoreVertical,
   Volume2,
   CreditCard,
+  Kanban,
+  SlidersHorizontal,
+  Zap,
 } from 'lucide-react';
 import { Account, AuthUser, AccountSubscriptionStatus } from '../types';
 import { UserAvatar } from './UserAvatar';
@@ -42,6 +45,8 @@ interface SettingsSidebarProps {
   onToggleDarkMode: () => void;
   onBackToChats: () => void;
   onOpenCRM?: () => void;
+  onOpenCRMSettings?: () => void;
+  isCRMAdmin?: boolean;
   currentAccount?: Account | null;
   user?: AuthUser | null;
   availableAccounts?: Account[];
@@ -70,6 +75,8 @@ export const SettingsSidebar: React.FC<SettingsSidebarProps> = ({
   onToggleDarkMode,
   onBackToChats,
   onOpenCRM,
+  onOpenCRMSettings,
+  isCRMAdmin = false,
   currentAccount,
   user,
   availableAccounts = [],
@@ -115,16 +122,9 @@ export const SettingsSidebar: React.FC<SettingsSidebarProps> = ({
     {
       id: 'commercial_tools' as SettingModalType,
       title: 'Ferramentas comerciais',
-      description: 'Respostas rápidas (/), atalhos da equipe',
+      description: 'CRM — Funil de Vendas, configurações e respostas (/)',
       icon: Store,
-      onClick: () => {
-        if (onOpenQuickRepliesManager) {
-          onOpenQuickRepliesManager();
-        } else {
-          if (onOpenCRM) onOpenCRM();
-          setActiveModal('commercial_tools');
-        }
-      },
+      onClick: () => setActiveModal('commercial_tools'),
     },
     ...(onOpenSubscription
       ? [
@@ -418,6 +418,122 @@ export const SettingsSidebar: React.FC<SettingsSidebarProps> = ({
           )}
         </div>
       </div>
+
+      {/* MODAL / SUB-VIEW: Ferramentas comerciais */}
+      {activeModal === 'commercial_tools' && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-xs animate-in fade-in">
+          <div
+            className={`w-full max-w-md rounded-2xl p-6 shadow-2xl border ${
+              darkMode ? 'bg-[#202c33] border-[#2f3b43] text-[#e9edef]' : 'bg-white border-gray-200 text-[#111b21]'
+            }`}
+          >
+            <div className="flex items-center justify-between mb-4">
+              <div className="flex items-center gap-2.5 font-bold text-base">
+                <Store className="w-5 h-5 text-[#00a884]" />
+                <span>Ferramentas comerciais</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveModal('none')}
+                className={`p-1.5 rounded-full cursor-pointer ${
+                  darkMode ? 'hover:bg-white/10 text-gray-400' : 'hover:bg-gray-100 text-gray-500'
+                }`}
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="space-y-2.5">
+              {onOpenCRM && (
+                <button
+                  type="button"
+                  id="settings-commercial-open-crm"
+                  onClick={() => {
+                    setActiveModal('none');
+                    onOpenCRM();
+                  }}
+                  className={`w-full p-3.5 rounded-xl border flex items-center justify-between gap-3 text-left transition-colors cursor-pointer ${
+                    darkMode
+                      ? 'bg-[#111b21] border-[#2a3942] hover:border-[#00a884]'
+                      : 'bg-[#f8fafb] border-gray-200 hover:border-[#00a884]'
+                  }`}
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-9 h-9 rounded-lg bg-[#00a884]/15 text-[#00a884] flex items-center justify-center shrink-0">
+                      <Kanban className="w-4 h-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="font-semibold text-sm">CRM — Funil de Vendas</div>
+                      <div className="text-xs text-[#8696a0] truncate">
+                        Visualizar oportunidades e mover etapas no Kanban
+                      </div>
+                    </div>
+                  </div>
+                  <ChevronRight className="w-4 h-4 text-[#8696a0] shrink-0" />
+                </button>
+              )}
+
+              {isCRMAdmin && onOpenCRMSettings && (
+                <button
+                  type="button"
+                  id="settings-commercial-open-crm-settings"
+                  onClick={() => {
+                    setActiveModal('none');
+                    onOpenCRMSettings();
+                  }}
+                  className={`w-full p-3.5 rounded-xl border flex items-center justify-between gap-3 text-left transition-colors cursor-pointer ${
+                    darkMode
+                      ? 'bg-[#111b21] border-[#2a3942] hover:border-[#00a884]'
+                      : 'bg-[#f8fafb] border-gray-200 hover:border-[#00a884]'
+                  }`}
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-9 h-9 rounded-lg bg-[#00a884]/15 text-[#00a884] flex items-center justify-center shrink-0">
+                      <SlidersHorizontal className="w-4 h-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="font-semibold text-sm">Configurações do funil</div>
+                      <div className="text-xs text-[#8696a0] truncate">
+                        Editar etapas, cores e ordem do funil (Admin)
+                      </div>
+                    </div>
+                  </div>
+                  <ChevronRight className="w-4 h-4 text-[#8696a0] shrink-0" />
+                </button>
+              )}
+
+              {onOpenQuickRepliesManager && (
+                <button
+                  type="button"
+                  id="settings-commercial-open-quick-replies"
+                  onClick={() => {
+                    setActiveModal('none');
+                    onOpenQuickRepliesManager();
+                  }}
+                  className={`w-full p-3.5 rounded-xl border flex items-center justify-between gap-3 text-left transition-colors cursor-pointer ${
+                    darkMode
+                      ? 'bg-[#111b21] border-[#2a3942] hover:border-[#00a884]'
+                      : 'bg-[#f8fafb] border-gray-200 hover:border-[#00a884]'
+                  }`}
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-9 h-9 rounded-lg bg-[#00a884]/15 text-[#00a884] flex items-center justify-center shrink-0">
+                      <Zap className="w-4 h-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="font-semibold text-sm">Respostas rápidas (/)</div>
+                      <div className="text-xs text-[#8696a0] truncate">
+                        Atalhos de mensagens prontas para a equipe
+                      </div>
+                    </div>
+                  </div>
+                  <ChevronRight className="w-4 h-4 text-[#8696a0] shrink-0" />
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* MODAL / SUB-VIEW: Conversas (Tema, Papel de Parede) */}
       {activeModal === 'chats' && (
