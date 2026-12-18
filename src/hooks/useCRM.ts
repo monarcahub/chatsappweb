@@ -17,7 +17,10 @@ import {
 import { supabase, isSupabaseConfigured, ensureSupabaseConfig } from '../lib/supabase';
 import {
   applyOptimisticDealMove,
+  buildDealInsertPayload,
+  buildDealUpdatePayload,
   computeNextStageDealPosition,
+  formatSupabaseDealError,
   isValidAuthorizedAccountId,
   sortDealsInStage,
   sortStagesByPosition,
@@ -696,7 +699,10 @@ export function useCRM({
           .limit(1);
 
         if (dupErr) {
-          return { success: false, error: dupErr.message || 'Erro ao verificar oportunidades existentes.' };
+          return {
+            success: false,
+            error: formatSupabaseDealError(dupErr, 'Erro ao verificar oportunidades existentes.'),
+          };
         }
 
         if (Array.isArray(openMatches) && openMatches.length > 0) {
@@ -720,51 +726,38 @@ export function useCRM({
         if (stErr || !stageRow) {
           return {
             success: false,
-            error: 'A etapa selecionada não pertence ao funil e empresa informados.',
+            error: stErr
+              ? formatSupabaseDealError(
+                  stErr,
+                  'Erro ao validar etapa do funil selecionado.'
+                )
+              : 'A etapa selecionada não pertence ao funil e empresa informados.',
           };
         }
-
-        const stageType = (
-          stageRow.stage_type === 'won'
-            ? 'won'
-            : stageRow.stage_type === 'lost'
-            ? 'lost'
-            : 'open'
-        ) as CRMStageType;
 
         const dealsInTargetStage = dealsRef.current.filter(
           (d) => d.pipelineId === payload.pipelineId && d.stageId === payload.stageId
         );
         const nextPos = computeNextStageDealPosition(dealsInTargetStage);
 
-        const safeValue = Number.isFinite(payload.dealValue) && payload.dealValue >= 0
-          ? payload.dealValue
-          : 0;
-
-        const insertBody: Record<string, any> = {
-          account_id: payload.accountId,
-          pipeline_id: payload.pipelineId,
-          stage_id: payload.stageId,
-          contact_id: payload.contactId,
-          title: payload.title.trim(),
-          deal_value: safeValue,
-          currency: 'BRL',
-          status: stageType,
+        // Envia exclusivamente as colunas autorizadas para INSERT em public.deals.
+        // Campos como status, closed_at, created_at, created_by, updated_at, source,
+        // pipeline_stage e currency (default BRL) são controlados pelo banco/trigger crm_prepare_deal.
+        const insertBody = buildDealInsertPayload({
+          accountId: payload.accountId,
+          contactId: payload.contactId,
+          channelId: payload.channelId ?? null,
+          conversationId: payload.conversationId ?? null,
+          pipelineId: payload.pipelineId,
+          stageId: payload.stageId,
+          title: payload.title,
+          dealValue: payload.dealValue,
           position: nextPos,
-          channel_id:
-            payload.channelId && UUID_REGEX.test(payload.channelId) ? payload.channelId : null,
-          conversation_id:
-            payload.conversationId && UUID_REGEX.test(payload.conversationId)
-              ? payload.conversationId
-              : null,
-          assigned_agent_id:
-            payload.assignedAgentId && UUID_REGEX.test(payload.assignedAgentId)
-              ? payload.assignedAgentId
-              : null,
-          assigned_agent_name: payload.assignedAgentName || null,
-          expected_close_date: payload.expectedCloseDate || null,
-          created_by: userId || null,
-        };
+          expectedCloseDate: payload.expectedCloseDate ?? null,
+          assignedAgentId: payload.assignedAgentId ?? null,
+          assignedAgentName: payload.assignedAgentName ?? null,
+          lossReason: null,
+        });
 
         const { data: inserted, error: insErr } = await supabase
           .from('deals')
@@ -775,7 +768,36 @@ export function useCRM({
           .single();
 
         if (insErr || !inserted) {
-          return { success: false, error: insErr?.message || 'Erro ao criar oportunidade.' };
+          if (insErr?.code === '23505') {
+            const { data: existingRows } = await supabase
+              .from('deals')
+              .select(
+                'id, account_id, pipeline_id, stage_id, contact_id, channel_id, conversation_id, title, deal_value, currency, status, position, assigned_agent_id, assigned_agent_name, expected_close_date, loss_reason, closed_at, created_by, created_at, updated_at'
+              )
+              .eq('account_id', payload.accountId)
+              .eq('contact_id', payload.contactId)
+              .eq('pipeline_id', payload.pipelineId)
+              .eq('status', 'open')
+              .limit(1);
+
+            const hydratedDup =
+              Array.isArray(existingRows) && existingRows.length > 0
+                ? (await hydrateDeals([mapDealRow(existingRows[0])], channels))[0]
+                : undefined;
+
+            return {
+              success: false,
+              existingDeal: hydratedDup,
+              error: hydratedDup
+                ? `Este contato já possui uma oportunidade em aberto neste funil (${hydratedDup.title}).`
+                : 'Este contato já possui uma oportunidade em aberto neste funil.',
+            };
+          }
+
+          return {
+            success: false,
+            error: formatSupabaseDealError(insErr, 'Erro ao criar oportunidade.'),
+          };
         }
 
         const [hydrated] = await hydrateDeals([mapDealRow(inserted)], channels);
@@ -785,10 +807,13 @@ export function useCRM({
 
         return { success: true, deal: hydrated };
       } catch (err: any) {
-        return { success: false, error: err?.message || 'Erro ao criar oportunidade.' };
+        return {
+          success: false,
+          error: formatSupabaseDealError(err, 'Erro ao criar oportunidade.'),
+        };
       }
     },
-    [authorizedAccountIds, channels, hydrateDeals, selectedPipeline?.id, userId]
+    [authorizedAccountIds, channels, hydrateDeals, selectedPipeline?.id]
   );
 
   const moveDealStage = useCallback(
@@ -855,27 +880,24 @@ export function useCRM({
 
       try {
         await ensureSupabaseConfig();
-        const updatePayload: Record<string, any> = {
-          stage_id: targetStageId,
+        // Envia exclusivamente colunas autorizadas para UPDATE em public.deals
+        // (status e closed_at são recalculados automaticamente pelo trigger crm_prepare_deal).
+        const updatePayload = buildDealUpdatePayload({
+          stageId: targetStageId,
           position: newPosition,
-          status: targetStage.stageType,
-        };
-
-        if (targetStage.stageType === 'lost') {
-          if (options?.lossReason !== undefined) {
-            updatePayload.loss_reason = options.lossReason || null;
-          }
-        } else {
-          updatePayload.loss_reason = null;
-        }
-
-        if (
-          options?.dealValue !== undefined &&
-          Number.isFinite(options.dealValue) &&
-          options.dealValue >= 0
-        ) {
-          updatePayload.deal_value = options.dealValue;
-        }
+          lossReason:
+            targetStage.stageType === 'lost'
+              ? options?.lossReason !== undefined
+                ? options.lossReason || null
+                : undefined
+              : null,
+          dealValue:
+            options?.dealValue !== undefined &&
+            Number.isFinite(options.dealValue) &&
+            options.dealValue >= 0
+              ? options.dealValue
+              : undefined,
+        });
 
         const { data: updatedRow, error: updErr } = await supabase
           .from('deals')
@@ -888,7 +910,10 @@ export function useCRM({
           .single();
 
         if (updErr || !updatedRow) {
-          throw new Error(updErr?.message || 'Erro ao mover oportunidade.');
+          const msg = formatSupabaseDealError(updErr, 'Erro ao mover oportunidade.');
+          setDeals(snapshot);
+          setActionError(msg);
+          return { success: false, error: msg };
         }
 
         const mapped = mapDealRow(updatedRow);
@@ -910,7 +935,10 @@ export function useCRM({
       } catch (err: any) {
         // Rollback on failure
         setDeals(snapshot);
-        const msg = err?.message || 'Não foi possível atualizar a etapa da oportunidade.';
+        const msg = formatSupabaseDealError(
+          err,
+          'Não foi possível atualizar a etapa da oportunidade.'
+        );
         setActionError(msg);
         return { success: false, error: msg };
       } finally {
@@ -929,28 +957,21 @@ export function useCRM({
         return { success: false, error: 'Oportunidade ou empresa inválida.' };
       }
 
-      const updateFields: Record<string, any> = {};
-      if (payload.title !== undefined) {
-        if (!payload.title.trim()) {
-          return { success: false, error: 'O título da oportunidade não pode ficar vazio.' };
-        }
-        updateFields.title = payload.title.trim();
+      if (payload.title !== undefined && !payload.title.trim()) {
+        return { success: false, error: 'O título da oportunidade não pode ficar vazio.' };
       }
-      if (payload.dealValue !== undefined) {
-        updateFields.deal_value =
-          Number.isFinite(payload.dealValue) && payload.dealValue >= 0 ? payload.dealValue : 0;
-      }
-      if (payload.assignedAgentId !== undefined) {
-        updateFields.assigned_agent_id = payload.assignedAgentId || null;
-      }
-      if (payload.assignedAgentName !== undefined) {
-        updateFields.assigned_agent_name = payload.assignedAgentName || null;
-      }
-      if (payload.expectedCloseDate !== undefined) {
-        updateFields.expected_close_date = payload.expectedCloseDate || null;
-      }
-      if (payload.lossReason !== undefined) {
-        updateFields.loss_reason = payload.lossReason || null;
+
+      const updateFields = buildDealUpdatePayload({
+        title: payload.title,
+        dealValue: payload.dealValue,
+        assignedAgentId: payload.assignedAgentId,
+        assignedAgentName: payload.assignedAgentName,
+        expectedCloseDate: payload.expectedCloseDate,
+        lossReason: payload.lossReason,
+      });
+
+      if (Object.keys(updateFields).length === 0) {
+        return { success: true };
       }
 
       try {
@@ -966,7 +987,9 @@ export function useCRM({
           .single();
 
         if (updErr || !updatedRow) {
-          throw new Error(updErr?.message || 'Erro ao salvar alterações.');
+          const msg = formatSupabaseDealError(updErr, 'Erro ao salvar alterações.');
+          setActionError(msg);
+          return { success: false, error: msg };
         }
 
         const mapped = mapDealRow(updatedRow);
@@ -986,7 +1009,7 @@ export function useCRM({
         );
         return { success: true };
       } catch (err: any) {
-        const msg = err?.message || 'Erro ao atualizar oportunidade.';
+        const msg = formatSupabaseDealError(err, 'Erro ao atualizar oportunidade.');
         setActionError(msg);
         return { success: false, error: msg };
       }

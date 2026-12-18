@@ -3,7 +3,11 @@ import assert from 'node:assert/strict';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import {
+  ALLOWED_DEAL_INSERT_COLUMNS,
+  ALLOWED_DEAL_UPDATE_COLUMNS,
   applyOptimisticDealMove,
+  buildDealInsertPayload,
+  buildDealUpdatePayload,
   computeCRMKpiMetrics,
   computeNextStageDealPosition,
   filterCRMDeals,
@@ -11,6 +15,7 @@ import {
   formatBRL,
   formatConversionRate,
   formatExpectedCloseDate,
+  formatSupabaseDealError,
   isValidAuthorizedAccountId,
 } from '../src/utils/crmHelpers';
 import { LeftNavRail } from '../src/components/LeftNavRail';
@@ -454,3 +459,74 @@ test('RightPanel mantém estágios da conversa e exibe ação para criar/abrir o
   assert.match(openDealHtml, /id="btn-right-panel-open-crm-deal"/);
   assert.match(openDealHtml, /Abrir oportunidade: Plano Anual/);
 });
+
+test('Payload INSERT e UPDATE em deals enviam exclusivamente colunas autorizadas', () => {
+  const insertPayload = buildDealInsertPayload({
+    accountId: ACCOUNT_A,
+    contactId: CONTACT_1,
+    channelId: CHANNEL_1,
+    conversationId: null,
+    pipelineId: PIPELINE_1,
+    stageId: STAGE_OPEN,
+    title: '  Nova Oportunidade  ',
+    dealValue: 1850,
+    position: 2,
+    expectedCloseDate: '2026-12-31',
+    assignedAgentId: null,
+    assignedAgentName: null,
+    lossReason: null,
+  });
+
+  const allowedInsertSet = new Set<string>(ALLOWED_DEAL_INSERT_COLUMNS);
+  for (const key of Object.keys(insertPayload)) {
+    assert.ok(allowedInsertSet.has(key), `Coluna não autorizada no INSERT: ${key}`);
+  }
+  assert.equal('status' in insertPayload, false);
+  assert.equal('currency' in insertPayload, false);
+  assert.equal('created_by' in insertPayload, false);
+  assert.equal('closed_at' in insertPayload, false);
+  assert.equal('pipeline_stage' in insertPayload, false);
+  assert.equal(insertPayload.title, 'Nova Oportunidade');
+
+  const updatePayload = buildDealUpdatePayload({
+    stageId: STAGE_LOST,
+    position: 1,
+    title: 'Oportunidade Ajustada',
+    dealValue: 900,
+    expectedCloseDate: '2026-12-28',
+    assignedAgentId: '99999999-9999-4999-8999-999999999991',
+    assignedAgentName: 'Carlos Vendas',
+    lossReason: 'Sem orçamento',
+  });
+
+  const allowedUpdateSet = new Set<string>(ALLOWED_DEAL_UPDATE_COLUMNS);
+  for (const key of Object.keys(updatePayload)) {
+    assert.ok(allowedUpdateSet.has(key), `Coluna não autorizada no UPDATE: ${key}`);
+  }
+  assert.equal('status' in updatePayload, false);
+  assert.equal('account_id' in updatePayload, false);
+  assert.equal('closed_at' in updatePayload, false);
+  assert.equal('pipeline_stage' in updatePayload, false);
+});
+
+test('Tratamento de erro Supabase: 23505 amigável e código/mensagem/detalhes/hint para demais erros', () => {
+  const dupMsg = formatSupabaseDealError(
+    { code: '23505', message: 'duplicate key value violates unique constraint' },
+    'Erro genérico'
+  );
+  assert.equal(dupMsg, 'Este contato já possui uma oportunidade em aberto neste funil.');
+
+  const permMsg = formatSupabaseDealError(
+    {
+      code: '42501',
+      message: 'permission denied for table deals',
+      details: 'column status not permitted',
+      hint: 'Check column grants',
+    },
+    'Erro genérico'
+  );
+  assert.match(permMsg, /\[42501\] permission denied for table deals/);
+  assert.match(permMsg, /Detalhes: column status not permitted/);
+  assert.match(permMsg, /Dica: Check column grants/);
+});
+

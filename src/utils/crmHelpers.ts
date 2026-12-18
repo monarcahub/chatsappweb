@@ -282,3 +282,172 @@ export function getDealStatusLabel(status: CRMDeal['status']): string {
       return 'Em aberto';
   }
 }
+
+const UUID_CHECK_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export const ALLOWED_DEAL_INSERT_COLUMNS = [
+  'account_id',
+  'contact_id',
+  'channel_id',
+  'conversation_id',
+  'pipeline_id',
+  'stage_id',
+  'title',
+  'deal_value',
+  'position',
+  'expected_close_date',
+  'assigned_agent_id',
+  'assigned_agent_name',
+  'loss_reason',
+] as const;
+
+export const ALLOWED_DEAL_UPDATE_COLUMNS = [
+  'stage_id',
+  'position',
+  'title',
+  'deal_value',
+  'expected_close_date',
+  'assigned_agent_id',
+  'assigned_agent_name',
+  'loss_reason',
+] as const;
+
+export interface RawDealInsertInput {
+  accountId: string;
+  contactId: string;
+  channelId?: string | null;
+  conversationId?: string | null;
+  pipelineId: string;
+  stageId: string;
+  title: string;
+  dealValue: number;
+  position: number;
+  expectedCloseDate?: string | null;
+  assignedAgentId?: string | null;
+  assignedAgentName?: string | null;
+  lossReason?: string | null;
+}
+
+export interface RawDealUpdateInput {
+  stageId?: string;
+  position?: number;
+  title?: string;
+  dealValue?: number;
+  expectedCloseDate?: string | null;
+  assignedAgentId?: string | null;
+  assignedAgentName?: string | null;
+  lossReason?: string | null;
+}
+
+/**
+ * Constroi explicitamente apenas as colunas permitidas para INSERT em public.deals.
+ * Colunas controladas pelo trigger crm_prepare_deal / defaults do banco
+ * (status, closed_at, created_at, created_by, updated_at, currency, source, pipeline_stage)
+ * nunca são enviadas.
+ */
+export function buildDealInsertPayload(input: RawDealInsertInput): Record<string, any> {
+  const safeValue =
+    Number.isFinite(input.dealValue) && input.dealValue >= 0 ? input.dealValue : 0;
+  const safePosition =
+    Number.isFinite(input.position) && input.position >= 0 ? input.position : 0;
+
+  return {
+    account_id: input.accountId,
+    contact_id: input.contactId,
+    channel_id:
+      input.channelId && UUID_CHECK_REGEX.test(input.channelId) ? input.channelId : null,
+    conversation_id:
+      input.conversationId && UUID_CHECK_REGEX.test(input.conversationId)
+        ? input.conversationId
+        : null,
+    pipeline_id: input.pipelineId,
+    stage_id: input.stageId,
+    title: input.title.trim(),
+    deal_value: safeValue,
+    position: safePosition,
+    expected_close_date: input.expectedCloseDate || null,
+    assigned_agent_id:
+      input.assignedAgentId && UUID_CHECK_REGEX.test(input.assignedAgentId)
+        ? input.assignedAgentId
+        : null,
+    assigned_agent_name: input.assignedAgentName || null,
+    loss_reason: input.lossReason || null,
+  };
+}
+
+/**
+ * Constroi explicitamente apenas as colunas permitidas para UPDATE em public.deals.
+ */
+export function buildDealUpdatePayload(input: RawDealUpdateInput): Record<string, any> {
+  const payload: Record<string, any> = {};
+
+  if (input.stageId !== undefined) {
+    payload.stage_id = input.stageId;
+  }
+  if (input.position !== undefined && Number.isFinite(input.position)) {
+    payload.position = input.position;
+  }
+  if (input.title !== undefined) {
+    payload.title = input.title.trim();
+  }
+  if (input.dealValue !== undefined) {
+    payload.deal_value =
+      Number.isFinite(input.dealValue) && input.dealValue >= 0 ? input.dealValue : 0;
+  }
+  if (input.expectedCloseDate !== undefined) {
+    payload.expected_close_date = input.expectedCloseDate || null;
+  }
+  if (input.assignedAgentId !== undefined) {
+    payload.assigned_agent_id =
+      input.assignedAgentId && UUID_CHECK_REGEX.test(input.assignedAgentId)
+        ? input.assignedAgentId
+        : null;
+  }
+  if (input.assignedAgentName !== undefined) {
+    payload.assigned_agent_name = input.assignedAgentName || null;
+  }
+  if (input.lossReason !== undefined) {
+    payload.loss_reason = input.lossReason || null;
+  }
+
+  return payload;
+}
+
+export interface SupabaseErrorLike {
+  code?: string | null;
+  message?: string | null;
+  details?: string | null;
+  hint?: string | null;
+}
+
+export function formatSupabaseDealError(
+  err: SupabaseErrorLike | null | undefined,
+  fallbackMessage: string
+): string {
+  if (!err) return fallbackMessage;
+
+  const code = typeof err.code === 'string' ? err.code.trim() : '';
+  if (code === '23505') {
+    return 'Este contato já possui uma oportunidade em aberto neste funil.';
+  }
+
+  const message = typeof err.message === 'string' ? err.message.trim() : '';
+  const details = typeof err.details === 'string' ? err.details.trim() : '';
+  const hint = typeof err.hint === 'string' ? err.hint.trim() : '';
+
+  const parts: string[] = [];
+  if (code || message) {
+    parts.push(`${code ? `[${code}] ` : ''}${message || fallbackMessage}`);
+  } else {
+    parts.push(fallbackMessage);
+  }
+  if (details) {
+    parts.push(`Detalhes: ${details}`);
+  }
+  if (hint) {
+    parts.push(`Dica: ${hint}`);
+  }
+
+  return parts.join(' | ');
+}
+
