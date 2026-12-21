@@ -26,7 +26,17 @@ import { QuickRepliesManagerModal } from './components/QuickRepliesManagerModal'
 import { CRMView } from './components/crm/CRMView';
 import { CRMDealModal } from './components/crm/CRMDealModal';
 import { useCRM } from './hooks/useCRM';
-import { ChannelType, CRMCreateDealDraft, CRMDeal, Tag, ToolsSection } from './types';
+import {
+  ChannelType,
+  ContactCRMContext,
+  CRMCreateDealDraft,
+  CRMDeal,
+  CRMRightPanelSyncState,
+  CRMStageItem,
+  Tag,
+  ToolsSection,
+} from './types';
+import { sortContactDealsForPanel } from './utils/crmHelpers';
 import { INITIAL_TAGS } from './data/mockData';
 import { supabase, isSupabaseConfigured, ensureSupabaseConfig } from './lib/supabase';
 
@@ -228,7 +238,12 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
     isOpen: boolean;
     draft: CRMCreateDealDraft | null;
   }>({ isOpen: false, draft: null });
-  const [rightPanelLinkedDeal, setRightPanelLinkedDeal] = useState<CRMDeal | null>(null);
+  const [rightPanelCRMContext, setRightPanelCRMContext] = useState<ContactCRMContext | null>(null);
+  const [rightPanelCRMSyncState, setRightPanelCRMSyncState] =
+    useState<CRMRightPanelSyncState>('idle');
+  const [rightPanelCRMError, setRightPanelCRMError] = useState<string | null>(null);
+  const [rightPanelCRMRetryCount, setRightPanelCRMRetryCount] = useState(0);
+  const lastRightPanelCRMKeyRef = useRef<string>('');
   const [isAIActiveGlobal, setIsAIActiveGlobal] = useState<boolean>(() => {
     const saved = localStorage.getItem('chatsapp_ai_global_active');
     return saved !== null ? saved === 'true' : true;
@@ -497,33 +512,114 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
     enabled:
       activeRailTab === 'crm' ||
       activeRailTab === 'settings' ||
-      chatDealModalState.isOpen,
+      chatDealModalState.isOpen ||
+      isRightPanelOpen,
   });
 
-  // Verifica se o contato da conversa aberta já possui uma oportunidade em aberto para exibir atalho no RightPanel
+  // Carrega e mantém sincronizado o contexto oficial do CRM (deals, crm_pipelines, crm_stages) para a conversa aberta
   useEffect(() => {
     const convAccountId =
       selectedConversation?.accountId || selectedConversation?.contact?.accountId || '';
     const contactId = selectedConversation?.contact?.id || '';
+    const convId = selectedConversation?.id || '';
+
     if (!isRightPanelOpen || !selectedConversation || !convAccountId || !contactId) {
-      setRightPanelLinkedDeal(null);
+      lastRightPanelCRMKeyRef.current = '';
+      setRightPanelCRMContext(null);
+      setRightPanelCRMSyncState('idle');
+      setRightPanelCRMError(null);
       return;
     }
 
+    const scopeKey = `${convAccountId}:${contactId}:${convId}`;
+    const isNewScope = lastRightPanelCRMKeyRef.current !== scopeKey;
+    lastRightPanelCRMKeyRef.current = scopeKey;
+
     let cancelled = false;
+    if (isNewScope) {
+      setRightPanelCRMContext(null);
+      setRightPanelCRMSyncState('loading');
+      setRightPanelCRMError(null);
+    }
+
     crm
-      .findOpenDealByContactInCurrentScope(convAccountId, contactId)
-      .then((found) => {
-        if (!cancelled) setRightPanelLinkedDeal(found);
+      .loadContactCRMContext(convAccountId, contactId, convId)
+      .then((ctx) => {
+        if (cancelled) return;
+        setRightPanelCRMContext(ctx);
+        setRightPanelCRMError(null);
+        setRightPanelCRMSyncState(ctx.hasCRMConfigured ? 'synced' : 'legacy');
       })
-      .catch(() => {
-        if (!cancelled) setRightPanelLinkedDeal(null);
+      .catch((err: any) => {
+        if (cancelled) return;
+        setRightPanelCRMError(err?.message || 'Erro ao carregar informações do CRM.');
+        setRightPanelCRMSyncState('error');
       });
 
     return () => {
       cancelled = true;
     };
-  }, [isRightPanelOpen, selectedConversation?.id, selectedConversation?.contact?.id]);
+  }, [
+    isRightPanelOpen,
+    selectedConversation?.id,
+    selectedConversation?.accountId,
+    selectedConversation?.contact?.id,
+    crm.syncVersion,
+    rightPanelCRMRetryCount,
+    crm.loadContactCRMContext,
+  ]);
+
+  const rightPanelLinkedDeal = useMemo(() => {
+    if (!rightPanelCRMContext?.deals?.length) return null;
+    return rightPanelCRMContext.deals.find((d) => d.status === 'open') || null;
+  }, [rightPanelCRMContext]);
+
+  const handleMoveCRMDealStageFromPanel = async (
+    deal: CRMDeal,
+    targetStage: CRMStageItem,
+    options?: { lossReason?: string | null; dealValue?: number }
+  ) => {
+    const result = await crm.moveDealStage(deal.id, targetStage.id, {
+      lossReason: options?.lossReason,
+      dealValue: options?.dealValue,
+      dealContext: deal,
+      targetStageContext: targetStage,
+    });
+    if (result.success && result.deal) {
+      const updatedDeal = result.deal;
+      setRightPanelCRMContext((prev) => {
+        if (!prev) return prev;
+        const nextDeals = sortContactDealsForPanel(
+          prev.deals.map((d) => (d.id === updatedDeal.id ? updatedDeal : d)),
+          prev.conversationId,
+          prev.pipelines
+        );
+        return { ...prev, deals: nextDeals };
+      });
+      setRightPanelCRMSyncState('synced');
+      setRightPanelCRMError(null);
+    }
+    return result;
+  };
+
+  const handleUpdateCRMDealValueFromPanel = async (deal: CRMDeal, nextValue: number) => {
+    const result = await crm.updateDeal(deal.id, { dealValue: nextValue }, deal);
+    if (result.success && result.deal) {
+      const updatedDeal = result.deal;
+      setRightPanelCRMContext((prev) => {
+        if (!prev) return prev;
+        const nextDeals = sortContactDealsForPanel(
+          prev.deals.map((d) => (d.id === updatedDeal.id ? updatedDeal : d)),
+          prev.conversationId,
+          prev.pipelines
+        );
+        return { ...prev, deals: nextDeals };
+      });
+      setRightPanelCRMSyncState('synced');
+      setRightPanelCRMError(null);
+    }
+    return result;
+  };
 
   // Sistema de Notificações Visuais Flutuantes In-App (WhatsApp Web Style)
   const [inAppNotification, setInAppNotification] = useState<{
@@ -1101,6 +1197,7 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
           >
             <RightPanel
               contact={selectedConversation.contact}
+              conversationId={selectedConversation.id}
               channelId={selectedConversation.channelId}
               channelName={selectedConversation.channelName}
               connectedChannels={connectedChannels}
@@ -1119,6 +1216,12 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
               darkMode={darkMode}
               onUpdateContactName={(newName) => updateContact(selectedConversation.id, { name: newName })}
               leadAdReferral={leadAdReferral}
+              crmContext={rightPanelCRMContext}
+              crmSyncState={rightPanelCRMSyncState}
+              crmError={rightPanelCRMError}
+              onRetryCRMSync={() => setRightPanelCRMRetryCount((prev) => prev + 1)}
+              onMoveCRMDealStage={handleMoveCRMDealStageFromPanel}
+              onUpdateCRMDealValue={handleUpdateCRMDealValueFromPanel}
               linkedOpenDeal={
                 rightPanelLinkedDeal
                   ? {
@@ -1265,7 +1368,17 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
           handleOpenCRMModule();
         }}
         onDealCreated={(createdDeal) => {
-          setRightPanelLinkedDeal(createdDeal);
+          setRightPanelCRMContext((prev) => {
+            if (!prev || prev.contactId !== createdDeal.contactId) return prev;
+            const merged = prev.deals.some((d) => d.id === createdDeal.id)
+              ? prev.deals.map((d) => (d.id === createdDeal.id ? createdDeal : d))
+              : [createdDeal, ...prev.deals];
+            return {
+              ...prev,
+              deals: sortContactDealsForPanel(merged, prev.conversationId, prev.pipelines),
+            };
+          });
+          setRightPanelCRMSyncState('synced');
         }}
       />
 

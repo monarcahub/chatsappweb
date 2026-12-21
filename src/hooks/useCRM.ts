@@ -4,6 +4,7 @@ import {
   AccountUserRole,
   AuthUser,
   ChannelType,
+  ContactCRMContext,
   CRMActivity,
   CRMAgentOption,
   CRMContactSummary,
@@ -22,6 +23,7 @@ import {
   computeNextStageDealPosition,
   formatSupabaseDealError,
   isValidAuthorizedAccountId,
+  sortContactDealsForPanel,
   sortDealsInStage,
   sortStagesByPosition,
 } from '../utils/crmHelpers';
@@ -64,10 +66,13 @@ export interface MoveDealOptions {
   targetIndex?: number;
   lossReason?: string | null;
   dealValue?: number;
+  dealContext?: CRMDeal;
+  targetStageContext?: CRMStageItem;
 }
 
 export interface CRMActionResult {
   success: boolean;
+  deal?: CRMDeal;
   error?: string;
 }
 
@@ -193,13 +198,21 @@ export function useCRM({
   const [error, setError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [pendingDealIds, setPendingDealIds] = useState<Set<string>>(new Set());
+  const [syncVersion, setSyncVersion] = useState<number>(0);
 
   const pendingDealIdsRef = useRef<Set<string>>(new Set());
   const dealsRef = useRef<CRMDeal[]>(deals);
   dealsRef.current = deals;
   const stagesRef = useRef<CRMStageItem[]>(stages);
   stagesRef.current = stages;
+  const selectedPipelineIdRef = useRef<string>(selectedPipelineId);
+  selectedPipelineIdRef.current = selectedPipelineId;
   const epochRef = useRef<number>(0);
+  const realtimeReloadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const bumpSyncVersion = useCallback(() => {
+    setSyncVersion((prev) => prev + 1);
+  }, []);
 
   const authorizedAccountIds = useMemo(
     () =>
@@ -515,6 +528,184 @@ export function useCRM({
     }
   }, [enabled, currentAccountId, selectedPipelineId, targetReadAccountIds.join(',')]);
 
+  const loadCRMDataRef = useRef(loadCRMData);
+  loadCRMDataRef.current = loadCRMData;
+  const authorizedAccountIdsRef = useRef(authorizedAccountIds);
+  authorizedAccountIdsRef.current = authorizedAccountIds;
+  const targetReadAccountIdsRef = useRef(targetReadAccountIds);
+  targetReadAccountIdsRef.current = targetReadAccountIds;
+  const channelsRef = useRef(channels);
+  channelsRef.current = channels;
+  const hydrateDealsRef = useRef(hydrateDeals);
+  hydrateDealsRef.current = hydrateDeals;
+
+  // Realtime sync bidirecional (deals, crm_stages, crm_pipelines) respeitando isolamento multiempresa
+  const targetAccountIdsKey = targetReadAccountIds.join(',');
+  useEffect(() => {
+    if (!enabled || !userId || !targetAccountIdsKey) return;
+
+    let cancelled = false;
+    let activeChannel: any = null;
+
+    const scheduleReload = () => {
+      if (realtimeReloadTimerRef.current) {
+        clearTimeout(realtimeReloadTimerRef.current);
+      }
+      realtimeReloadTimerRef.current = setTimeout(() => {
+        if (!cancelled) {
+          void loadCRMDataRef.current();
+          bumpSyncVersion();
+        }
+      }, 250);
+    };
+
+    const isAllowedEventAccount = (payload: any): boolean => {
+      const accId = String(payload?.new?.account_id || payload?.old?.account_id || '');
+      if (!accId) return false;
+      return (
+        targetReadAccountIdsRef.current.includes(accId) &&
+        authorizedAccountIdsRef.current.includes(accId)
+      );
+    };
+
+    (async () => {
+      await ensureSupabaseConfig();
+      if (cancelled || !isSupabaseConfigured) return;
+
+      const singleAccountId =
+        targetReadAccountIdsRef.current.length === 1
+          ? targetReadAccountIdsRef.current[0]
+          : null;
+      const filterClause = singleAccountId ? `account_id=eq.${singleAccountId}` : undefined;
+      const topicSuffix = singleAccountId || 'multi';
+
+      activeChannel = supabase
+        .channel(`crm-realtime-${topicSuffix}-${userId.slice(0, 8)}-${Date.now()}`)
+        .on(
+          'postgres_changes',
+          {
+            event: '*',
+            schema: 'public',
+            table: 'deals',
+            ...(filterClause ? { filter: filterClause } : {}),
+          },
+          (payload: any) => {
+            if (cancelled || !isAllowedEventAccount(payload)) return;
+            const eventType = String(payload?.eventType || '').toUpperCase();
+            const newRow = payload?.new;
+            const oldRow = payload?.old;
+            const dealId = String(newRow?.id || oldRow?.id || '');
+
+            // Evita sobrescrever movimentações otimistas em andamento pelo próprio cliente
+            if (dealId && pendingDealIdsRef.current.has(dealId)) return;
+
+            if (eventType === 'DELETE' && dealId) {
+              setDeals((prev) => prev.filter((d) => d.id !== dealId));
+              bumpSyncVersion();
+              return;
+            }
+
+            if (eventType === 'UPDATE' && newRow && dealId) {
+              const mapped = mapDealRow(newRow);
+              const existingIdx = dealsRef.current.findIndex((d) => d.id === dealId);
+              if (existingIdx >= 0) {
+                setDeals((prev) =>
+                  prev.map((d) =>
+                    d.id === dealId
+                      ? {
+                          ...d,
+                          ...mapped,
+                          contact: d.contact,
+                          channelName: d.channelName,
+                          channelType: d.channelType,
+                          conversationStatus: d.conversationStatus,
+                        }
+                      : d
+                  )
+                );
+                bumpSyncVersion();
+                return;
+              }
+              if (
+                mapped.pipelineId &&
+                mapped.pipelineId === selectedPipelineIdRef.current
+              ) {
+                void hydrateDealsRef.current([mapped], channelsRef.current).then((res) => {
+                  if (cancelled || !res[0]) return;
+                  setDeals((prev) =>
+                    prev.some((d) => d.id === res[0].id)
+                      ? prev.map((d) => (d.id === res[0].id ? res[0] : d))
+                      : [...prev, res[0]]
+                  );
+                });
+              }
+              bumpSyncVersion();
+              return;
+            }
+
+            if (eventType === 'INSERT' && newRow && dealId) {
+              const mapped = mapDealRow(newRow);
+              if (
+                mapped.pipelineId &&
+                mapped.pipelineId === selectedPipelineIdRef.current
+              ) {
+                void hydrateDealsRef.current([mapped], channelsRef.current).then((res) => {
+                  if (cancelled || !res[0]) return;
+                  setDeals((prev) =>
+                    prev.some((d) => d.id === res[0].id)
+                      ? prev.map((d) => (d.id === res[0].id ? res[0] : d))
+                      : [...prev, res[0]]
+                  );
+                });
+              }
+              bumpSyncVersion();
+              return;
+            }
+
+            scheduleReload();
+          }
+        )
+        .on(
+          'postgres_changes',
+          {
+            event: '*',
+            schema: 'public',
+            table: 'crm_stages',
+            ...(filterClause ? { filter: filterClause } : {}),
+          },
+          (payload: any) => {
+            if (cancelled || !isAllowedEventAccount(payload)) return;
+            scheduleReload();
+          }
+        )
+        .on(
+          'postgres_changes',
+          {
+            event: '*',
+            schema: 'public',
+            table: 'crm_pipelines',
+            ...(filterClause ? { filter: filterClause } : {}),
+          },
+          (payload: any) => {
+            if (cancelled || !isAllowedEventAccount(payload)) return;
+            scheduleReload();
+          }
+        )
+        .subscribe();
+    })();
+
+    return () => {
+      cancelled = true;
+      if (realtimeReloadTimerRef.current) {
+        clearTimeout(realtimeReloadTimerRef.current);
+        realtimeReloadTimerRef.current = null;
+      }
+      if (activeChannel) {
+        supabase.removeChannel(activeChannel);
+      }
+    };
+  }, [enabled, userId, targetAccountIdsKey, bumpSyncVersion]);
+
   const selectPipeline = useCallback((pipelineId: string) => {
     setSelectedPipelineId(pipelineId);
   }, []);
@@ -802,8 +993,13 @@ export function useCRM({
 
         const [hydrated] = await hydrateDeals([mapDealRow(inserted)], channels);
         if (hydrated && hydrated.pipelineId === selectedPipeline?.id) {
-          setDeals((prev) => [...prev, hydrated]);
+          setDeals((prev) =>
+            prev.some((d) => d.id === hydrated.id)
+              ? prev.map((d) => (d.id === hydrated.id ? hydrated : d))
+              : [...prev, hydrated]
+          );
         }
+        bumpSyncVersion();
 
         return { success: true, deal: hydrated };
       } catch (err: any) {
@@ -813,7 +1009,7 @@ export function useCRM({
         };
       }
     },
-    [authorizedAccountIds, channels, hydrateDeals, selectedPipeline?.id]
+    [authorizedAccountIds, bumpSyncVersion, channels, hydrateDeals, selectedPipeline?.id]
   );
 
   const moveDealStage = useCallback(
@@ -829,7 +1025,9 @@ export function useCRM({
         return { success: false, error: 'Movimentação já em andamento para esta oportunidade.' };
       }
 
-      const existingDeal = dealsRef.current.find((d) => d.id === dealId);
+      const existingDeal =
+        dealsRef.current.find((d) => d.id === dealId) ||
+        (options?.dealContext?.id === dealId ? options.dealContext : undefined);
       if (!existingDeal) {
         return { success: false, error: 'Oportunidade não encontrada.' };
       }
@@ -838,15 +1036,24 @@ export function useCRM({
         return { success: false, error: 'Empresa não autorizada para esta operação.' };
       }
 
-      const targetStage = stagesRef.current.find(
-        (s) => s.id === targetStageId && s.accountId === existingDeal.accountId
-      );
+      const targetStage =
+        stagesRef.current.find(
+          (s) => s.id === targetStageId && s.accountId === existingDeal.accountId
+        ) ||
+        (options?.targetStageContext?.id === targetStageId &&
+        options.targetStageContext.accountId === existingDeal.accountId &&
+        options.targetStageContext.pipelineId === existingDeal.pipelineId
+          ? options.targetStageContext
+          : undefined);
       if (!targetStage) {
         return { success: false, error: 'Etapa de destino inválida.' };
       }
 
       const stageDeals = dealsRef.current.filter(
-        (d) => d.stageId === targetStageId && d.id !== dealId
+        (d) =>
+          d.pipelineId === existingDeal.pipelineId &&
+          d.stageId === targetStageId &&
+          d.id !== dealId
       );
       const newPosition = computeNextStageDealPosition(stageDeals, options?.targetIndex);
 
@@ -856,27 +1063,30 @@ export function useCRM({
         options?.lossReason === undefined &&
         options?.dealValue === undefined
       ) {
-        return { success: true };
+        return { success: true, deal: existingDeal };
       }
 
+      const isInCurrentDeals = dealsRef.current.some((d) => d.id === dealId);
       const snapshot = dealsRef.current;
       pendingDealIdsRef.current.add(dealId);
       setPendingDealIds(new Set(pendingDealIdsRef.current));
 
-      // Optimistic update
-      setDeals((prev) =>
-        applyOptimisticDealMove(
-          prev,
-          dealId,
-          targetStageId,
-          targetStage.stageType,
-          newPosition,
-          {
-            lossReason: options?.lossReason,
-            dealValue: options?.dealValue,
-          }
-        )
-      );
+      // Optimistic update quando a oportunidade estiver carregada no pipeline atual
+      if (isInCurrentDeals) {
+        setDeals((prev) =>
+          applyOptimisticDealMove(
+            prev,
+            dealId,
+            targetStageId,
+            targetStage.stageType,
+            newPosition,
+            {
+              lossReason: options?.lossReason,
+              dealValue: options?.dealValue,
+            }
+          )
+        );
+      }
 
       try {
         await ensureSupabaseConfig();
@@ -911,30 +1121,42 @@ export function useCRM({
 
         if (updErr || !updatedRow) {
           const msg = formatSupabaseDealError(updErr, 'Erro ao mover oportunidade.');
-          setDeals(snapshot);
+          if (isInCurrentDeals) setDeals(snapshot);
           setActionError(msg);
           return { success: false, error: msg };
         }
 
         const mapped = mapDealRow(updatedRow);
-        setDeals((prev) =>
-          prev.map((d) =>
-            d.id === dealId
-              ? {
-                  ...d,
-                  ...mapped,
-                  contact: d.contact,
-                  channelName: d.channelName,
-                  channelType: d.channelType,
-                  conversationStatus: d.conversationStatus,
-                }
-              : d
-          )
-        );
-        return { success: true };
+        const mergedDeal: CRMDeal = {
+          ...existingDeal,
+          ...mapped,
+          contact: existingDeal.contact,
+          channelName: existingDeal.channelName,
+          channelType: existingDeal.channelType,
+          conversationStatus: existingDeal.conversationStatus,
+        };
+
+        if (isInCurrentDeals) {
+          setDeals((prev) =>
+            prev.map((d) =>
+              d.id === dealId
+                ? {
+                    ...d,
+                    ...mapped,
+                    contact: d.contact,
+                    channelName: d.channelName,
+                    channelType: d.channelType,
+                    conversationStatus: d.conversationStatus,
+                  }
+                : d
+            )
+          );
+        }
+        bumpSyncVersion();
+        return { success: true, deal: mergedDeal };
       } catch (err: any) {
         // Rollback on failure
-        setDeals(snapshot);
+        if (isInCurrentDeals) setDeals(snapshot);
         const msg = formatSupabaseDealError(
           err,
           'Não foi possível atualizar a etapa da oportunidade.'
@@ -946,13 +1168,19 @@ export function useCRM({
         setPendingDealIds(new Set(pendingDealIdsRef.current));
       }
     },
-    [authorizedAccountIds]
+    [authorizedAccountIds, bumpSyncVersion]
   );
 
   const updateDeal = useCallback(
-    async (dealId: string, payload: UpdateDealPayload): Promise<CRMActionResult> => {
+    async (
+      dealId: string,
+      payload: UpdateDealPayload,
+      dealContext?: CRMDeal
+    ): Promise<CRMActionResult> => {
       setActionError(null);
-      const existing = dealsRef.current.find((d) => d.id === dealId);
+      const existing =
+        dealsRef.current.find((d) => d.id === dealId) ||
+        (dealContext?.id === dealId ? dealContext : undefined);
       if (!existing || !isValidAuthorizedAccountId(existing.accountId, authorizedAccountIds)) {
         return { success: false, error: 'Oportunidade ou empresa inválida.' };
       }
@@ -971,8 +1199,11 @@ export function useCRM({
       });
 
       if (Object.keys(updateFields).length === 0) {
-        return { success: true };
+        return { success: true, deal: existing };
       }
+
+      pendingDealIdsRef.current.add(dealId);
+      setPendingDealIds(new Set(pendingDealIdsRef.current));
 
       try {
         await ensureSupabaseConfig();
@@ -993,6 +1224,15 @@ export function useCRM({
         }
 
         const mapped = mapDealRow(updatedRow);
+        const mergedDeal: CRMDeal = {
+          ...existing,
+          ...mapped,
+          contact: existing.contact,
+          channelName: existing.channelName,
+          channelType: existing.channelType,
+          conversationStatus: existing.conversationStatus,
+        };
+
         setDeals((prev) =>
           prev.map((d) =>
             d.id === dealId
@@ -1007,14 +1247,18 @@ export function useCRM({
               : d
           )
         );
-        return { success: true };
+        bumpSyncVersion();
+        return { success: true, deal: mergedDeal };
       } catch (err: any) {
         const msg = formatSupabaseDealError(err, 'Erro ao atualizar oportunidade.');
         setActionError(msg);
         return { success: false, error: msg };
+      } finally {
+        pendingDealIdsRef.current.delete(dealId);
+        setPendingDealIds(new Set(pendingDealIdsRef.current));
       }
     },
-    [authorizedAccountIds]
+    [authorizedAccountIds, bumpSyncVersion]
   );
 
   const loadDealDetailsData = useCallback(
@@ -1147,9 +1391,10 @@ export function useCRM({
       }
       const updated = mapPipelineRow(data);
       setPipelines((prev) => prev.map((p) => (p.id === pipelineId ? updated : p)));
+      bumpSyncVersion();
       return { success: true };
     },
-    [isAdminForAccount]
+    [bumpSyncVersion, isAdminForAccount]
   );
 
   const updateStageSettings = useCallback(
@@ -1192,9 +1437,10 @@ export function useCRM({
       setStages((prev) =>
         sortStagesByPosition(prev.map((s) => (s.id === stageId ? updated : s)))
       );
+      bumpSyncVersion();
       return { success: true };
     },
-    [isAdminForAccount]
+    [bumpSyncVersion, isAdminForAccount]
   );
 
   const reorderStages = useCallback(
@@ -1222,13 +1468,14 @@ export function useCRM({
             .eq('account_id', accountId);
           if (err) throw new Error(err.message);
         }
+        bumpSyncVersion();
         return { success: true };
       } catch (err: any) {
         setStages(snapshot);
         return { success: false, error: err?.message || 'Erro ao reordenar etapas.' };
       }
     },
-    [isAdminForAccount]
+    [bumpSyncVersion, isAdminForAccount]
   );
 
   const createStage = useCallback(
@@ -1266,9 +1513,10 @@ export function useCRM({
 
       const created = mapStageRow(data);
       setStages((prev) => sortStagesByPosition([...prev, created]));
+      bumpSyncVersion();
       return { success: true };
     },
-    [isAdminForAccount]
+    [bumpSyncVersion, isAdminForAccount]
   );
 
   const findOpenDealByContactInCurrentScope = useCallback(
@@ -1343,6 +1591,85 @@ export function useCRM({
     return map;
   }, [deals, stages]);
 
+  const loadContactCRMContext = useCallback(
+    async (
+      accountId: string,
+      contactId: string,
+      conversationId?: string | null
+    ): Promise<ContactCRMContext> => {
+      if (
+        !isValidAuthorizedAccountId(accountId, authorizedAccountIds) ||
+        !UUID_REGEX.test(contactId)
+      ) {
+        throw new Error('Empresa ou contato inválido para consulta ao CRM.');
+      }
+
+      await ensureSupabaseConfig();
+      if (!isSupabaseConfigured) {
+        throw new Error('Conexão com o banco de dados não configurada.');
+      }
+
+      const [pRes, sRes, dRes] = await Promise.all([
+        supabase
+          .from('crm_pipelines')
+          .select('id, account_id, name, is_default, is_active, created_at, updated_at')
+          .eq('account_id', accountId)
+          .order('is_default', { ascending: false })
+          .order('created_at', { ascending: true }),
+        supabase
+          .from('crm_stages')
+          .select(
+            'id, account_id, pipeline_id, name, color, position, stage_type, is_active, created_at, updated_at'
+          )
+          .eq('account_id', accountId)
+          .order('position', { ascending: true }),
+        supabase
+          .from('deals')
+          .select(
+            'id, account_id, pipeline_id, stage_id, contact_id, channel_id, conversation_id, title, deal_value, currency, status, position, assigned_agent_id, assigned_agent_name, expected_close_date, loss_reason, closed_at, created_by, created_at, updated_at'
+          )
+          .eq('account_id', accountId)
+          .eq('contact_id', contactId)
+          .order('updated_at', { ascending: false }),
+      ]);
+
+      if (pRes.error) {
+        throw new Error(formatSupabaseDealError(pRes.error, 'Erro ao carregar funis do CRM.'));
+      }
+      if (sRes.error) {
+        throw new Error(formatSupabaseDealError(sRes.error, 'Erro ao carregar etapas do CRM.'));
+      }
+      if (dRes.error) {
+        throw new Error(
+          formatSupabaseDealError(dRes.error, 'Erro ao carregar oportunidades do contato.')
+        );
+      }
+
+      const activePipelines = (pRes.data || []).map(mapPipelineRow).filter((p) => p.isActive);
+      const activePipelineIds = new Set(activePipelines.map((p) => p.id));
+      const activeStages = sortStagesByPosition(
+        (sRes.data || [])
+          .map(mapStageRow)
+          .filter((s) => s.isActive && activePipelineIds.has(s.pipelineId))
+      );
+
+      const rawDeals = (dRes.data || []).map(mapDealRow);
+      const sortedDeals = sortContactDealsForPanel(rawDeals, conversationId, activePipelines);
+      const hasCRMConfigured = activePipelines.length > 0 && activeStages.length > 0;
+
+      return {
+        accountId,
+        contactId,
+        conversationId: conversationId ?? null,
+        hasCRMConfigured,
+        pipelines: activePipelines,
+        stages: activeStages,
+        deals: sortedDeals,
+      };
+    },
+    [authorizedAccountIds]
+  );
+
   return {
     pipelines,
     selectedPipeline,
@@ -1359,12 +1686,14 @@ export function useCRM({
     actionError,
     clearActionError: () => setActionError(null),
     pendingDealIds,
+    syncVersion,
     isAdminForCurrentPipeline: isAdminForAccount(selectedPipeline?.accountId),
     isAdminForAccount,
     refresh: () => loadCRMData(),
     searchContactsForAccount,
     loadAccountCreationContext,
     loadConversationsForContact,
+    loadContactCRMContext,
     createDeal,
     moveDealStage,
     updateDeal,

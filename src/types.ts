@@ -433,4 +433,21 @@ export interface CRMCreateDealDraft {
   title?: string;
 }
 
+export type CRMRightPanelSyncState =
+  | 'idle'
+  | 'loading'
+  | 'synced'
+  | 'saving'
+  | 'dirty'
+  | 'error'
+  | 'legacy';
 
+export interface ContactCRMContext {
+  accountId: string;
+  contactId: string;
+  conversationId?: string | null;
+  hasCRMConfigured: boolean;
+  pipelines: CRMPipeline[];
+  stages: CRMStageItem[];
+  deals: CRMDeal[];
+}

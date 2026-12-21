@@ -16,7 +16,12 @@ import {
   formatConversionRate,
   formatExpectedCloseDate,
   formatSupabaseDealError,
+  getStagesForDealPipeline,
+  isDealValueDifferent,
   isValidAuthorizedAccountId,
+  parseDealValueInput,
+  selectDefaultConversationDeal,
+  sortContactDealsForPanel,
 } from '../src/utils/crmHelpers';
 import { LeftNavRail } from '../src/components/LeftNavRail';
 import { TopMoreMenuDropdown } from '../src/components/TopMoreMenuDropdown';
@@ -530,3 +535,258 @@ test('Tratamento de erro Supabase: 23505 amigável e código/mensagem/detalhes/h
   assert.match(permMsg, /Dica: Check column grants/);
 });
 
+test('Helpers de sincronização: etapas ativas por funil, prioridade de seleção e parse pt-BR', () => {
+  const PIPELINE_2 = '33333333-3333-4333-8333-333333333334';
+  const STAGE_P1_A = '44444444-4444-4444-8444-444444444410';
+  const STAGE_P1_B = '44444444-4444-4444-8444-444444444411';
+  const STAGE_P1_INACTIVE = '44444444-4444-4444-8444-444444444412';
+  const STAGE_P2_A = '44444444-4444-4444-8444-444444444413';
+
+  const stages = [
+    { id: STAGE_P1_B, accountId: ACCOUNT_A, pipelineId: PIPELINE_1, name: 'Proposta', color: '#f59e0b', position: 2, stageType: 'open' as const, isActive: true },
+    { id: STAGE_P1_INACTIVE, accountId: ACCOUNT_A, pipelineId: PIPELINE_1, name: 'Arquivada', color: '#64748b', position: 1, stageType: 'open' as const, isActive: false },
+    { id: STAGE_P1_A, accountId: ACCOUNT_A, pipelineId: PIPELINE_1, name: 'Contato Inicial', color: '#3b82f6', position: 0, stageType: 'open' as const, isActive: true },
+    { id: STAGE_P2_A, accountId: ACCOUNT_A, pipelineId: PIPELINE_2, name: 'Outro Funil', color: '#8b5cf6', position: 0, stageType: 'open' as const, isActive: true },
+  ];
+
+  const p1Stages = getStagesForDealPipeline(stages, PIPELINE_1);
+  assert.deepEqual(p1Stages.map((s) => s.name), ['Contato Inicial', 'Proposta']);
+
+  const convCurrent = '88888888-8888-4888-8888-888888888890';
+  const convOther = '88888888-8888-4888-8888-888888888891';
+  const deals = [
+    makeDeal({ id: 'd-won-curr', status: 'won', conversationId: convCurrent, updatedAt: '2026-12-20T12:00:00Z' }),
+    makeDeal({ id: 'd-open-other', status: 'open', conversationId: convOther, pipelineId: PIPELINE_2, updatedAt: '2026-12-21T12:00:00Z' }),
+    makeDeal({ id: 'd-open-curr', status: 'open', conversationId: convCurrent, pipelineId: PIPELINE_1, updatedAt: '2026-12-19T12:00:00Z' }),
+  ];
+
+  const sorted = sortContactDealsForPanel(deals, convCurrent, [
+    { id: PIPELINE_1, isDefault: true },
+    { id: PIPELINE_2, isDefault: false },
+  ]);
+  assert.equal(sorted[0].id, 'd-open-curr');
+  assert.equal(selectDefaultConversationDeal(deals, convCurrent)?.id, 'd-open-curr');
+
+  assert.equal(parseDealValueInput('850,00'), 850);
+  assert.equal(parseDealValueInput('1.250,75'), 1250.75);
+  assert.equal(parseDealValueInput('850.5'), 850.5);
+  assert.equal(parseDealValueInput(''), 0);
+  assert.equal(parseDealValueInput('-10'), null);
+  assert.equal(isDealValueDifferent(850, 850.0), false);
+  assert.equal(isDealValueDifferent(850, 900), true);
+});
+
+test('RightPanel unificado exibe etapa/valor reais do CRM, seletor múltiplo, empty state sem simulação e badge honesto', () => {
+  const STAGE_PROPOSTA = '44444444-4444-4444-8444-444444444455';
+  const STAGE_CONTATO = '44444444-4444-4444-8444-444444444454';
+  const CONV_ID = '88888888-8888-4888-8888-888888888881';
+  const contact: Contact = {
+    id: CONTACT_1,
+    accountId: ACCOUNT_A,
+    name: 'Maria Oliveira',
+    phone: '+55 11 98888-1234',
+    avatarUrl: 'https://example.com/avatar.jpg',
+    channel: 'whatsapp',
+    channelId: CHANNEL_1,
+    coexistenceEnabled: true,
+    aiStatus: 'active',
+    crm: { dealStage: 'novo_lead', dealValue: 0, notes: [] },
+    tags: [],
+  };
+
+  const customStages: CRMStageItem[] = [
+    { id: STAGE_CONTATO, accountId: ACCOUNT_A, pipelineId: PIPELINE_1, name: 'Atendimento Inicial', color: '#3b82f6', position: 0, stageType: 'open', isActive: true },
+    { id: STAGE_PROPOSTA, accountId: ACCOUNT_A, pipelineId: PIPELINE_1, name: 'Proposta', color: '#f59e0b', position: 1, stageType: 'open', isActive: true },
+    { id: STAGE_WON, accountId: ACCOUNT_A, pipelineId: PIPELINE_1, name: 'Venda Concluída', color: '#10b981', position: 2, stageType: 'won', isActive: true },
+  ];
+
+  const dealProposta = makeDeal({
+    id: 'deal-proposta',
+    title: 'Projeto Iluminação LED',
+    stageId: STAGE_PROPOSTA,
+    dealValue: 850,
+    conversationId: CONV_ID,
+  });
+
+  // 1. Com CRM configurado e oportunidade vinculada: exibe Proposta e R$ 850,00 (NÃO exibe etapas estáticas)
+  const syncedHtml = renderToStaticMarkup(
+    <RightPanel
+      contact={contact}
+      conversationId={CONV_ID}
+      onClose={() => {}}
+      onUpdateAIStatus={() => {}}
+      onToggleCoexistence={() => {}}
+      onUpdateDealStage={() => {}}
+      onUpdateDealValue={() => {}}
+      onAddTag={() => {}}
+      onRemoveTag={() => {}}
+      onAddNote={() => {}}
+      availableTags={[]}
+      darkMode={true}
+      crmSyncState="synced"
+      crmContext={{
+        accountId: ACCOUNT_A,
+        contactId: CONTACT_1,
+        conversationId: CONV_ID,
+        hasCRMConfigured: true,
+        pipelines: [SAMPLE_PIPELINE],
+        stages: customStages,
+        deals: [dealProposta],
+      }}
+      onOpenExistingDealInCRM={() => {}}
+    />
+  );
+  assert.match(syncedHtml, /Proposta/);
+  assert.match(syncedHtml, /Atendimento Inicial/);
+  assert.match(syncedHtml, /Venda Concluída/);
+  assert.match(syncedHtml, /value="850\.00"/);
+  assert.match(syncedHtml, /850,00/);
+  assert.match(syncedHtml, /id="right-panel-sync-badge"/);
+  assert.match(syncedHtml, /Sincronizado/);
+  assert.doesNotMatch(syncedHtml, /1\. Novo Lead/);
+  assert.doesNotMatch(syncedHtml, /2\. Qualificado/);
+
+  // 2. Sem oportunidade vinculada em empresa com CRM: exibe botão de criação sem simular Novo Lead
+  const emptyCrmHtml = renderToStaticMarkup(
+    <RightPanel
+      contact={contact}
+      conversationId={CONV_ID}
+      onClose={() => {}}
+      onUpdateAIStatus={() => {}}
+      onToggleCoexistence={() => {}}
+      onUpdateDealStage={() => {}}
+      onUpdateDealValue={() => {}}
+      onAddTag={() => {}}
+      onRemoveTag={() => {}}
+      onAddNote={() => {}}
+      availableTags={[]}
+      darkMode={true}
+      crmSyncState="synced"
+      crmContext={{
+        accountId: ACCOUNT_A,
+        contactId: CONTACT_1,
+        conversationId: CONV_ID,
+        hasCRMConfigured: true,
+        pipelines: [SAMPLE_PIPELINE],
+        stages: customStages,
+        deals: [],
+      }}
+      onCreateDealFromChat={() => {}}
+    />
+  );
+  assert.match(emptyCrmHtml, /Nenhuma oportunidade vinculada/);
+  assert.match(emptyCrmHtml, /id="btn-right-panel-create-crm-deal"/);
+  assert.doesNotMatch(emptyCrmHtml, /1\. Novo Lead/);
+  assert.doesNotMatch(emptyCrmHtml, /id="btn-crm-stage-/);
+
+  // 3. Múltiplas oportunidades para o mesmo contato: exibe seletor identificando cada uma
+  const secondDeal = makeDeal({
+    id: 'deal-hist',
+    title: 'Compra Anterior',
+    status: 'won',
+    stageId: STAGE_WON,
+    dealValue: 420,
+    conversationId: null,
+  });
+  const multiHtml = renderToStaticMarkup(
+    <RightPanel
+      contact={contact}
+      conversationId={CONV_ID}
+      onClose={() => {}}
+      onUpdateAIStatus={() => {}}
+      onToggleCoexistence={() => {}}
+      onUpdateDealStage={() => {}}
+      onUpdateDealValue={() => {}}
+      onAddTag={() => {}}
+      onRemoveTag={() => {}}
+      onAddNote={() => {}}
+      availableTags={[]}
+      darkMode={false}
+      crmSyncState="synced"
+      crmContext={{
+        accountId: ACCOUNT_A,
+        contactId: CONTACT_1,
+        conversationId: CONV_ID,
+        hasCRMConfigured: true,
+        pipelines: [SAMPLE_PIPELINE],
+        stages: customStages,
+        deals: [dealProposta, secondDeal],
+      }}
+    />
+  );
+  assert.match(multiHtml, /id="select-right-panel-crm-deal"/);
+  assert.match(multiHtml, /Projeto Iluminação LED/);
+  assert.match(multiHtml, /Compra Anterior/);
+  assert.match(multiHtml, /esta conversa/);
+
+  // 4. Em estado de carregamento ou erro: NÃO exibe badge Sincronizado
+  const loadingHtml = renderToStaticMarkup(
+    <RightPanel
+      contact={contact}
+      onClose={() => {}}
+      onUpdateAIStatus={() => {}}
+      onToggleCoexistence={() => {}}
+      onUpdateDealStage={() => {}}
+      onUpdateDealValue={() => {}}
+      onAddTag={() => {}}
+      onRemoveTag={() => {}}
+      onAddNote={() => {}}
+      availableTags={[]}
+      darkMode={true}
+      crmSyncState="loading"
+    />
+  );
+  assert.doesNotMatch(loadingHtml, /id="right-panel-sync-badge"/);
+  assert.match(loadingHtml, /Carregando\.\.\./);
+
+  const errorHtml = renderToStaticMarkup(
+    <RightPanel
+      contact={contact}
+      onClose={() => {}}
+      onUpdateAIStatus={() => {}}
+      onToggleCoexistence={() => {}}
+      onUpdateDealStage={() => {}}
+      onUpdateDealValue={() => {}}
+      onAddTag={() => {}}
+      onRemoveTag={() => {}}
+      onAddNote={() => {}}
+      availableTags={[]}
+      darkMode={true}
+      crmSyncState="error"
+      crmError="Falha de permissão"
+      onRetryCRMSync={() => {}}
+    />
+  );
+  assert.doesNotMatch(errorHtml, /id="right-panel-sync-badge"/);
+  assert.match(errorHtml, /Erro ao sincronizar/);
+  assert.match(errorHtml, /Falha de permissão/);
+
+  // 5. Empresa sem funis configurados: mantém compatibilidade com funil legado
+  const legacyHtml = renderToStaticMarkup(
+    <RightPanel
+      contact={contact}
+      onClose={() => {}}
+      onUpdateAIStatus={() => {}}
+      onToggleCoexistence={() => {}}
+      onUpdateDealStage={() => {}}
+      onUpdateDealValue={() => {}}
+      onAddTag={() => {}}
+      onRemoveTag={() => {}}
+      onAddNote={() => {}}
+      availableTags={[]}
+      darkMode={true}
+      crmSyncState="legacy"
+      crmContext={{
+        accountId: ACCOUNT_A,
+        contactId: CONTACT_1,
+        hasCRMConfigured: false,
+        pipelines: [],
+        stages: [],
+        deals: [],
+      }}
+    />
+  );
+  assert.match(legacyHtml, /Funil legado/);
+  assert.doesNotMatch(legacyHtml, /id="right-panel-sync-badge"/);
+  assert.match(legacyHtml, /1\. Novo Lead/);
+});

@@ -26,20 +26,35 @@ import {
   ExternalLink,
   Image as ImageIcon,
   Video,
+  Loader2,
+  RefreshCw,
 } from 'lucide-react';
 import {
   Contact,
+  ContactCRMContext,
   AIStatus,
   Tag,
+  CRMDeal,
+  CRMRightPanelSyncState,
   CRMStage,
-  ConversationStatus,
+  CRMStageItem,
   SanitizedMetaAdReferral,
 } from '../types';
 import { TelegramIcon } from './TelegramIcon';
 import { resolveConversationChannelInfo, ChannelSummary } from '../utils/channelDisplay';
+import {
+  formatBRL,
+  getDealStatusLabel,
+  getStagesForDealPipeline,
+  isDealValueDifferent,
+  parseDealValueInput,
+  selectDefaultConversationDeal,
+} from '../utils/crmHelpers';
+import { CRMStageTransitionModal } from './crm/CRMStageTransitionModal';
 
 interface RightPanelProps {
   contact: Contact;
+  conversationId?: string;
   channelId?: string;
   channelName?: string;
   connectedChannels?: ChannelSummary[];
@@ -57,6 +72,19 @@ interface RightPanelProps {
   onCreateCustomTag?: (name: string, color?: string) => Tag;
   leadAdReferral?: SanitizedMetaAdReferral | null;
   linkedOpenDeal?: { id: string; title: string; dealValue?: number } | null;
+  crmContext?: ContactCRMContext | null;
+  crmSyncState?: CRMRightPanelSyncState;
+  crmError?: string | null;
+  onRetryCRMSync?: () => void;
+  onMoveCRMDealStage?: (
+    deal: CRMDeal,
+    targetStage: CRMStageItem,
+    options?: { lossReason?: string | null; dealValue?: number }
+  ) => Promise<{ success: boolean; deal?: CRMDeal; error?: string }>;
+  onUpdateCRMDealValue?: (
+    deal: CRMDeal,
+    nextValue: number
+  ) => Promise<{ success: boolean; deal?: CRMDeal; error?: string }>;
   onCreateDealFromChat?: () => void;
   onOpenExistingDealInCRM?: (dealId: string) => void;
 }
@@ -76,6 +104,7 @@ export const PRESET_TAG_COLORS = [
 
 export const RightPanel: React.FC<RightPanelProps> = ({
   contact,
+  conversationId,
   channelId,
   channelName,
   connectedChannels = [],
@@ -93,11 +122,37 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   onCreateCustomTag,
   leadAdReferral = null,
   linkedOpenDeal = null,
+  crmContext = null,
+  crmSyncState,
+  crmError = null,
+  onRetryCRMSync,
+  onMoveCRMDealStage,
+  onUpdateCRMDealValue,
   onCreateDealFromChat,
   onOpenExistingDealInCRM,
 }) => {
   const [newNoteText, setNewNoteText] = useState('');
-  const [dealValInput, setDealValInput] = useState(contact.crm.dealValue?.toString() || '');
+  const [dealValInput, setDealValInput] = useState(() => {
+    if (crmContext?.hasCRMConfigured) {
+      const initialDeal = selectDefaultConversationDeal(
+        crmContext.deals || [],
+        conversationId,
+        crmContext.pipelines || []
+      );
+      return initialDeal && Number.isFinite(initialDeal.dealValue)
+        ? initialDeal.dealValue.toFixed(2)
+        : '';
+    }
+    return contact.crm.dealValue?.toString() || '';
+  });
+  const [isDealValueFocused, setIsDealValueFocused] = useState(false);
+  const [selectedDealId, setSelectedDealId] = useState<string>('');
+  const [isSavingDeal, setIsSavingDeal] = useState(false);
+  const [localCrmError, setLocalCrmError] = useState<string | null>(null);
+  const [pendingTransition, setPendingTransition] = useState<{
+    deal: CRMDeal;
+    targetStage: CRMStageItem;
+  } | null>(null);
   const [showTagDropdown, setShowTagDropdown] = useState(false);
   const [isCreatingNewTag, setIsCreatingNewTag] = useState(false);
   const [newTagNameInput, setNewTagNameInput] = useState('');
@@ -106,6 +161,75 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   const [isEditingName, setIsEditingName] = useState(false);
   const [editedName, setEditedName] = useState(contact.name);
   const [adThumbError, setAdThumbError] = useState(false);
+
+  const hasCRMConfigured = Boolean(crmContext?.hasCRMConfigured);
+  const crmDeals = crmContext?.deals || [];
+  const crmPipelines = crmContext?.pipelines || [];
+  const crmStages = crmContext?.stages || [];
+
+  const effectiveSyncState: CRMRightPanelSyncState =
+    crmSyncState || (hasCRMConfigured ? 'synced' : 'legacy');
+
+  // Mantém a oportunidade selecionada coerente ao trocar de conversa ou atualizar lista
+  useEffect(() => {
+    setLocalCrmError(null);
+    if (!hasCRMConfigured || crmDeals.length === 0) {
+      setSelectedDealId('');
+      return;
+    }
+    setSelectedDealId((prev) => {
+      if (prev && crmDeals.some((d) => d.id === prev)) return prev;
+      const preferred = selectDefaultConversationDeal(crmDeals, conversationId, crmPipelines);
+      return preferred?.id || crmDeals[0].id;
+    });
+  }, [contact.id, conversationId, hasCRMConfigured, crmDeals, crmPipelines]);
+
+  const activeDeal: CRMDeal | null = hasCRMConfigured
+    ? crmDeals.find((d) => d.id === selectedDealId) ||
+      selectDefaultConversationDeal(crmDeals, conversationId, crmPipelines)
+    : null;
+
+  const activePipeline = activeDeal
+    ? crmPipelines.find((p) => p.id === activeDeal.pipelineId) || null
+    : null;
+
+  const activeDealStages = activeDeal
+    ? getStagesForDealPipeline(crmStages, activeDeal.pipelineId)
+    : [];
+
+  const hasOpenDealForContact = crmDeals.some((d) => d.status === 'open');
+
+  // Sincroniza o input de valor com o valor real do CRM (deals.deal_value)
+  useEffect(() => {
+    if (isDealValueFocused) return;
+    if (hasCRMConfigured) {
+      if (activeDeal) {
+        setDealValInput(
+          Number.isFinite(activeDeal.dealValue) ? activeDeal.dealValue.toFixed(2) : '0.00'
+        );
+      } else {
+        setDealValInput('');
+      }
+      return;
+    }
+    setDealValInput(contact.crm.dealValue !== undefined ? String(contact.crm.dealValue) : '');
+  }, [
+    hasCRMConfigured,
+    activeDeal?.id,
+    activeDeal?.dealValue,
+    activeDeal?.updatedAt,
+    contact.id,
+    contact.crm.dealValue,
+    isDealValueFocused,
+  ]);
+
+  const parsedCurrentInput = parseDealValueInput(dealValInput);
+  const isDealValueDirty = Boolean(
+    hasCRMConfigured &&
+      activeDeal &&
+      parsedCurrentInput !== null &&
+      isDealValueDifferent(parsedCurrentInput, activeDeal.dealValue)
+  );
 
   useEffect(() => {
     setEditedName(contact.name);
@@ -130,16 +254,86 @@ export const RightPanel: React.FC<RightPanelProps> = ({
     setNewNoteText('');
   };
 
-  const handleDealValueBlur = () => {
-    const num = parseFloat(dealValInput);
-    if (!isNaN(num)) {
-      onUpdateDealValue(num);
+  const handleSaveCRMDealValue = async () => {
+    if (!hasCRMConfigured || !activeDeal || !onUpdateCRMDealValue) {
+      const num = parseDealValueInput(dealValInput);
+      if (num !== null) onUpdateDealValue(num);
+      return;
+    }
+    const parsed = parseDealValueInput(dealValInput);
+    if (parsed === null) {
+      setLocalCrmError('Informe um valor numérico válido (maior ou igual a zero).');
+      return;
+    }
+    if (!isDealValueDifferent(parsed, activeDeal.dealValue)) {
+      setDealValInput(activeDeal.dealValue.toFixed(2));
+      return;
+    }
+    setLocalCrmError(null);
+    setIsSavingDeal(true);
+    try {
+      const result = await onUpdateCRMDealValue(activeDeal, parsed);
+      if (!result.success) {
+        setLocalCrmError(result.error || 'Erro ao atualizar valor da oportunidade.');
+        return;
+      }
+      const savedValue = result.deal?.dealValue ?? parsed;
+      setDealValInput(savedValue.toFixed(2));
+    } finally {
+      setIsSavingDeal(false);
     }
   };
 
-  // Funil de Vendas oficial solicitado:
-  // crm_stage ('novo_lead', 'qualificado', 'agendado', 'ganho', 'perdido')
-  const stages: { key: CRMStage; label: string; color: string }[] = [
+  const handleSelectCRMStage = async (targetStage: CRMStageItem) => {
+    if (!activeDeal || !onMoveCRMDealStage || isSavingDeal) return;
+    if (activeDeal.stageId === targetStage.id) return;
+
+    // Etapas ganho/perdido usam o mesmo modal de transição do Kanban
+    if (targetStage.stageType === 'won' || targetStage.stageType === 'lost') {
+      setPendingTransition({ deal: activeDeal, targetStage });
+      return;
+    }
+
+    setLocalCrmError(null);
+    setIsSavingDeal(true);
+    try {
+      const result = await onMoveCRMDealStage(activeDeal, targetStage);
+      if (!result.success) {
+        setLocalCrmError(result.error || 'Erro ao atualizar etapa da oportunidade.');
+      }
+    } finally {
+      setIsSavingDeal(false);
+    }
+  };
+
+  const handleConfirmStageTransition = async (payload: {
+    lossReason?: string | null;
+    dealValue?: number;
+  }) => {
+    if (!pendingTransition || !onMoveCRMDealStage) {
+      setPendingTransition(null);
+      return;
+    }
+    setLocalCrmError(null);
+    setIsSavingDeal(true);
+    try {
+      const result = await onMoveCRMDealStage(
+        pendingTransition.deal,
+        pendingTransition.targetStage,
+        payload
+      );
+      if (!result.success) {
+        setLocalCrmError(result.error || 'Erro ao mover oportunidade.');
+      } else {
+        setPendingTransition(null);
+      }
+    } finally {
+      setIsSavingDeal(false);
+    }
+  };
+
+  // Funil legado (usado exclusivamente quando a empresa ainda não possui funis configurados no CRM)
+  const legacyStages: { key: CRMStage; label: string; color: string }[] = [
     { key: 'novo_lead', label: '1. Novo Lead', color: 'bg-blue-500' },
     { key: 'qualificado', label: '2. Qualificado', color: 'bg-indigo-500' },
     { key: 'agendado', label: '3. Agendado', color: 'bg-amber-500' },
@@ -147,7 +341,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
     { key: 'perdido', label: '5. Perdido', color: 'bg-rose-500' },
   ];
 
-  // Normalização de estágio atual
+  // Normalização de estágio legado
   const currentStageKey = ((): CRMStage => {
     const s = contact.crm.dealStage as string;
     if (s === 'lead' || s === 'novo_lead') return 'novo_lead';
@@ -466,102 +660,409 @@ export const RightPanel: React.FC<RightPanelProps> = ({
           </div>
         )}
 
-        {/* Funil de Vendas (CRM Stage) */}
+        {/* Funil de Vendas (Fonte oficial: deals, crm_pipelines, crm_stages | Fallback legado se sem CRM) */}
         <div
+          data-testid="right-panel-funnel-card"
           className={`p-3.5 rounded-xl border ${
             darkMode ? 'bg-[#202c33] border-[#222e35]' : 'bg-white border-[#e9edef]'
           }`}
         >
-          <div className="flex items-center justify-between mb-2.5">
-            <div className="flex items-center gap-1.5 font-semibold text-xs text-[#00a884]">
-              <Layers className="w-3.5 h-3.5" />
-              <span>Funil de Vendas</span>
+          <div className="flex items-center justify-between mb-2.5 gap-2">
+            <div className="flex items-center gap-1.5 font-semibold text-xs text-[#00a884] min-w-0">
+              <Layers className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">Funil de Vendas</span>
             </div>
-            <span className="text-[10px] text-gray-400">Sincronizado</span>
+            {isSavingDeal ? (
+              <span className="inline-flex items-center gap-1 text-[10px] text-[#00a884] shrink-0">
+                <Loader2 className="w-3 h-3 animate-spin" />
+                <span>Salvando...</span>
+              </span>
+            ) : effectiveSyncState === 'loading' ? (
+              <span className="inline-flex items-center gap-1 text-[10px] text-gray-400 shrink-0">
+                <Loader2 className="w-3 h-3 animate-spin" />
+                <span>Carregando...</span>
+              </span>
+            ) : effectiveSyncState === 'error' || localCrmError ? (
+              <span className="inline-flex items-center gap-1 text-[10px] text-rose-400 shrink-0">
+                <AlertTriangle className="w-3 h-3" />
+                <span>Erro ao sincronizar</span>
+              </span>
+            ) : isDealValueDirty ? (
+              <span className="text-[10px] text-amber-400 shrink-0">Alteração pendente</span>
+            ) : hasCRMConfigured && effectiveSyncState === 'synced' ? (
+              <span
+                id="right-panel-sync-badge"
+                className="inline-flex items-center gap-1 text-[10px] text-[#00a884] shrink-0"
+              >
+                <Check className="w-3 h-3" />
+                <span>Sincronizado</span>
+              </span>
+            ) : effectiveSyncState === 'legacy' ? (
+              <span className="text-[10px] text-gray-400 shrink-0">Funil legado</span>
+            ) : null}
           </div>
 
-          <div className="grid grid-cols-1 gap-1.5">
-            {stages.map((st) => {
-              const isCurrent = currentStageKey === st.key;
-              return (
-                <button
-                  key={st.key}
-                  id={`btn-stage-${st.key}`}
-                  onClick={() => onUpdateDealStage(st.key)}
-                  className={`flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium transition-all ${
-                    isCurrent
-                      ? 'bg-[#00a884] text-white shadow-sm ring-1 ring-white/20'
-                      : darkMode
-                      ? 'bg-[#111b21] hover:bg-[#2a3942] text-gray-300'
-                      : 'bg-gray-100 hover:bg-gray-200 text-gray-700'
-                  }`}
-                >
-                  <div className="flex items-center gap-2">
-                    <span
-                      className={`w-2 h-2 rounded-full ${
-                        isCurrent ? 'bg-white' : st.color
-                      }`}
-                    />
-                    <span>{st.label}</span>
-                  </div>
-                  {isCurrent && <Check className="w-3.5 h-3.5" />}
-                </button>
-              );
-            })}
-          </div>
-
-          {/* Valor da Oportunidade */}
-          <div className="mt-3 pt-3 border-t border-gray-700/30">
-            <label className="block text-[11px] font-medium text-gray-400 mb-1">
-              Valor da Negociação (R$)
-            </label>
-            <div className="relative">
-              <span className="absolute left-3 top-2 text-xs text-gray-400">R$</span>
-              <input
-                id="input-deal-value"
-                type="number"
-                value={dealValInput}
-                onChange={(e) => setDealValInput(e.target.value)}
-                onBlur={handleDealValueBlur}
-                placeholder="0,00"
-                className={`w-full pl-9 pr-3 py-1.5 rounded-lg text-xs border ${
-                  darkMode
-                    ? 'bg-[#111b21] border-gray-700 text-[#e9edef]'
-                    : 'bg-gray-50 border-gray-300 text-[#111b21]'
-                } focus:outline-none focus:border-[#00a884]`}
-              />
+          {localCrmError && (
+            <div
+              className={`mb-2.5 p-2 rounded-lg border text-[11px] flex items-start gap-1.5 ${
+                darkMode
+                  ? 'bg-rose-950/35 border-rose-500/40 text-rose-200'
+                  : 'bg-rose-50 border-rose-200 text-rose-800'
+              }`}
+            >
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-rose-500" />
+              <span className="break-words">{localCrmError}</span>
             </div>
-          </div>
+          )}
 
-          {/* Integração direta com o módulo CRM — Funil de Vendas */}
-          {(linkedOpenDeal || onCreateDealFromChat) && (
-            <div className="mt-3 pt-3 border-t border-gray-700/30">
-              {linkedOpenDeal && onOpenExistingDealInCRM ? (
+          {effectiveSyncState === 'loading' && !hasCRMConfigured ? (
+            <div className="space-y-2 py-2">
+              <div className={`h-8 rounded-lg animate-pulse ${darkMode ? 'bg-[#111b21]' : 'bg-gray-100'}`} />
+              <div className={`h-8 rounded-lg animate-pulse ${darkMode ? 'bg-[#111b21]' : 'bg-gray-100'}`} />
+              <div className={`h-8 rounded-lg animate-pulse ${darkMode ? 'bg-[#111b21]' : 'bg-gray-100'}`} />
+            </div>
+          ) : effectiveSyncState === 'error' && !hasCRMConfigured ? (
+            <div
+              className={`p-3 rounded-lg border text-xs space-y-2 ${
+                darkMode
+                  ? 'bg-[#111b21] border-rose-500/30 text-[#d1d7db]'
+                  : 'bg-rose-50/60 border-rose-200 text-[#111b21]'
+              }`}
+            >
+              <p className="text-[11px] leading-relaxed">
+                {crmError || 'Não foi possível carregar os dados comerciais do CRM.'}
+              </p>
+              {onRetryCRMSync && (
                 <button
                   type="button"
-                  id="btn-right-panel-open-crm-deal"
-                  onClick={() => onOpenExistingDealInCRM(linkedOpenDeal.id)}
-                  className={`w-full py-2 px-3 rounded-lg border text-xs font-semibold flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                  onClick={onRetryCRMSync}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-[#00a884] hover:bg-[#02906f] text-white transition-colors cursor-pointer"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  <span>Tentar novamente</span>
+                </button>
+              )}
+            </div>
+          ) : hasCRMConfigured ? (
+            crmDeals.length === 0 || !activeDeal ? (
+              <div className="space-y-2.5">
+                <div
+                  className={`p-3 rounded-lg border text-xs ${
                     darkMode
-                      ? 'bg-[#111b21] border-[#00a884]/40 text-[#00a884] hover:bg-[#182229]'
-                      : 'bg-emerald-50/70 border-[#00a884]/40 text-[#008f6f] hover:bg-emerald-50'
+                      ? 'bg-[#111b21] border-[#2a3942] text-[#aebac1]'
+                      : 'bg-gray-50 border-gray-200 text-[#54656f]'
                   }`}
                 >
-                  <span className="truncate">Abrir oportunidade: {linkedOpenDeal.title}</span>
-                  <ChevronRight className="w-3.5 h-3.5 shrink-0" />
-                </button>
-              ) : onCreateDealFromChat ? (
-                <button
-                  type="button"
-                  id="btn-right-panel-create-crm-deal"
-                  onClick={onCreateDealFromChat}
-                  className="w-full py-2 px-3 rounded-lg bg-[#00a884] hover:bg-[#02906f] text-white text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                  <p className={`font-medium mb-0.5 ${darkMode ? 'text-[#e9edef]' : 'text-[#111b21]'}`}>
+                    Nenhuma oportunidade vinculada
+                  </p>
+                  <p className="text-[11px] leading-relaxed">
+                    Crie uma oportunidade para gerenciar etapa e valor diretamente pelo funil real do CRM.
+                  </p>
+                </div>
+                {onCreateDealFromChat && (
+                  <button
+                    type="button"
+                    id="btn-right-panel-create-crm-deal"
+                    onClick={onCreateDealFromChat}
+                    className="w-full py-2 px-3 rounded-lg bg-[#00a884] hover:bg-[#02906f] text-white text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Criar oportunidade no Funil</span>
+                  </button>
+                )}
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {/* Seletor quando existem múltiplas oportunidades para o contato */}
+                {crmDeals.length > 1 && (
+                  <div>
+                    <label
+                      htmlFor="select-right-panel-crm-deal"
+                      className={`block text-[11px] font-medium mb-1 ${
+                        darkMode ? 'text-[#8696a0]' : 'text-[#54656f]'
+                      }`}
+                    >
+                      Oportunidades deste contato ({crmDeals.length})
+                    </label>
+                    <select
+                      id="select-right-panel-crm-deal"
+                      value={activeDeal.id}
+                      onChange={(e) => {
+                        setLocalCrmError(null);
+                        setSelectedDealId(e.target.value);
+                      }}
+                      className={`w-full px-2.5 py-1.5 rounded-lg text-xs border focus:outline-none focus:border-[#00a884] ${
+                        darkMode
+                          ? 'bg-[#111b21] border-[#2a3942] text-[#e9edef]'
+                          : 'bg-gray-50 border-gray-300 text-[#111b21]'
+                      }`}
+                    >
+                      {crmDeals.map((d) => {
+                        const pipeName =
+                          crmPipelines.find((p) => p.id === d.pipelineId)?.name || 'Funil';
+                        const statusLbl = getDealStatusLabel(d.status);
+                        const convTag =
+                          conversationId && d.conversationId === conversationId
+                            ? ' · esta conversa'
+                            : '';
+                        return (
+                          <option key={d.id} value={d.id}>
+                            {d.title} — {pipeName} ({statusLbl} · {formatBRL(d.dealValue)}){convTag}
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </div>
+                )}
+
+                {/* Cabeçalho da oportunidade selecionada */}
+                <div
+                  className={`p-2.5 rounded-lg border text-[11px] ${
+                    darkMode ? 'bg-[#111b21] border-[#2a3942]' : 'bg-gray-50 border-gray-200'
+                  }`}
                 >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>Criar oportunidade no Funil</span>
-                </button>
-              ) : null}
-            </div>
+                  <div className="flex items-start justify-between gap-2">
+                    <span
+                      className={`font-semibold truncate ${
+                        darkMode ? 'text-[#e9edef]' : 'text-[#111b21]'
+                      }`}
+                      title={activeDeal.title}
+                    >
+                      {activeDeal.title}
+                    </span>
+                    <span
+                      className={`px-1.5 py-0.5 rounded text-[10px] font-semibold shrink-0 ${
+                        activeDeal.status === 'won'
+                          ? darkMode
+                            ? 'bg-emerald-500/15 text-emerald-300'
+                            : 'bg-emerald-50 text-emerald-700'
+                          : activeDeal.status === 'lost'
+                          ? darkMode
+                            ? 'bg-rose-500/15 text-rose-300'
+                            : 'bg-rose-50 text-rose-700'
+                          : darkMode
+                          ? 'bg-blue-500/15 text-blue-300'
+                          : 'bg-blue-50 text-blue-700'
+                      }`}
+                    >
+                      {getDealStatusLabel(activeDeal.status)}
+                    </span>
+                  </div>
+                  <div
+                    className={`mt-1 flex items-center justify-between gap-2 text-[10px] ${
+                      darkMode ? 'text-[#8696a0]' : 'text-[#54656f]'
+                    }`}
+                  >
+                    <span className="truncate">{activePipeline?.name || 'Funil do CRM'}</span>
+                    <span className="font-semibold tabular-nums shrink-0">
+                      {formatBRL(activeDeal.dealValue)}
+                    </span>
+                  </div>
+                  {conversationId &&
+                    activeDeal.conversationId &&
+                    activeDeal.conversationId !== conversationId && (
+                      <p className={`mt-1 text-[10px] ${darkMode ? 'text-amber-300/90' : 'text-amber-700'}`}>
+                        Vinculada a outro atendimento deste contato
+                      </p>
+                    )}
+                </div>
+
+                {/* Etapas dinâmicas ativas do funil ao qual a oportunidade pertence */}
+                <div className="grid grid-cols-1 gap-1.5">
+                  {activeDealStages.map((st) => {
+                    const isCurrent = activeDeal.stageId === st.id;
+                    return (
+                      <button
+                        key={st.id}
+                        type="button"
+                        id={`btn-crm-stage-${st.id}`}
+                        disabled={isSavingDeal}
+                        onClick={() => void handleSelectCRMStage(st)}
+                        className={`flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium transition-all cursor-pointer disabled:opacity-60 ${
+                          isCurrent
+                            ? 'bg-[#00a884] text-white shadow-sm ring-1 ring-white/20'
+                            : darkMode
+                            ? 'bg-[#111b21] hover:bg-[#2a3942] text-gray-300'
+                            : 'bg-gray-100 hover:bg-gray-200 text-gray-700'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span
+                            className="w-2 h-2 rounded-full shrink-0"
+                            style={{
+                              backgroundColor: isCurrent ? '#ffffff' : st.color || '#00a884',
+                            }}
+                          />
+                          <span className="truncate">{st.name}</span>
+                        </div>
+                        {isCurrent && <Check className="w-3.5 h-3.5 shrink-0" />}
+                      </button>
+                    );
+                  })}
+                  {activeDealStages.length === 0 && (
+                    <p className={`text-[11px] italic ${darkMode ? 'text-[#8696a0]' : 'text-[#54656f]'}`}>
+                      Nenhuma etapa ativa encontrada neste funil.
+                    </p>
+                  )}
+                </div>
+
+                {/* Valor real da oportunidade (deals.deal_value) */}
+                <div className="mt-3 pt-3 border-t border-gray-700/30">
+                  <label
+                    htmlFor="input-deal-value"
+                    className={`block text-[11px] font-medium mb-1 ${
+                      darkMode ? 'text-gray-400' : 'text-[#54656f]'
+                    }`}
+                  >
+                    Valor da Negociação (R$)
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <div className="relative flex-1">
+                      <span className="absolute left-3 top-2 text-xs text-gray-400">R$</span>
+                      <input
+                        id="input-deal-value"
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        value={dealValInput}
+                        disabled={isSavingDeal}
+                        onFocus={() => setIsDealValueFocused(true)}
+                        onChange={(e) => {
+                          setLocalCrmError(null);
+                          setDealValInput(e.target.value);
+                        }}
+                        onBlur={() => {
+                          setIsDealValueFocused(false);
+                          void handleSaveCRMDealValue();
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.currentTarget.blur();
+                          } else if (e.key === 'Escape') {
+                            setDealValInput(activeDeal.dealValue.toFixed(2));
+                            setLocalCrmError(null);
+                            e.currentTarget.blur();
+                          }
+                        }}
+                        placeholder="0.00"
+                        className={`w-full pl-9 pr-3 py-1.5 rounded-lg text-xs border tabular-nums ${
+                          darkMode
+                            ? 'bg-[#111b21] border-gray-700 text-[#e9edef]'
+                            : 'bg-gray-50 border-gray-300 text-[#111b21]'
+                        } focus:outline-none focus:border-[#00a884] disabled:opacity-60`}
+                      />
+                    </div>
+                    {isDealValueDirty && (
+                      <button
+                        type="button"
+                        id="btn-save-deal-value"
+                        disabled={isSavingDeal}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => void handleSaveCRMDealValue()}
+                        title="Salvar valor"
+                        className="p-2 rounded-lg bg-[#00a884] hover:bg-[#02906f] text-white transition-colors cursor-pointer disabled:opacity-60 shrink-0"
+                      >
+                        <Check className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Ações rápidas com o módulo CRM */}
+                <div className="pt-2 border-t border-gray-700/30 space-y-2">
+                  {onOpenExistingDealInCRM && (
+                    <button
+                      type="button"
+                      id="btn-right-panel-open-crm-deal"
+                      onClick={() => onOpenExistingDealInCRM(activeDeal.id)}
+                      className={`w-full py-2 px-3 rounded-lg border text-xs font-semibold flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                        darkMode
+                          ? 'bg-[#111b21] border-[#00a884]/40 text-[#00a884] hover:bg-[#182229]'
+                          : 'bg-emerald-50/70 border-[#00a884]/40 text-[#008f6f] hover:bg-emerald-50'
+                      }`}
+                    >
+                      <span className="truncate">Abrir oportunidade: {activeDeal.title}</span>
+                      <ChevronRight className="w-3.5 h-3.5 shrink-0" />
+                    </button>
+                  )}
+                  {!hasOpenDealForContact && onCreateDealFromChat && (
+                    <button
+                      type="button"
+                      id="btn-right-panel-create-crm-deal"
+                      onClick={onCreateDealFromChat}
+                      className="w-full py-2 px-3 rounded-lg bg-[#00a884] hover:bg-[#02906f] text-white text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>Criar nova oportunidade</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            )
+          ) : (
+            /* Compatibilidade para empresas sem funis configurados no CRM */
+            <>
+              <div className="grid grid-cols-1 gap-1.5">
+                {legacyStages.map((st) => {
+                  const isCurrent = currentStageKey === st.key;
+                  return (
+                    <button
+                      key={st.key}
+                      id={`btn-stage-${st.key}`}
+                      onClick={() => onUpdateDealStage(st.key)}
+                      className={`flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium transition-all ${
+                        isCurrent
+                          ? 'bg-[#00a884] text-white shadow-sm ring-1 ring-white/20'
+                          : darkMode
+                          ? 'bg-[#111b21] hover:bg-[#2a3942] text-gray-300'
+                          : 'bg-gray-100 hover:bg-gray-200 text-gray-700'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={`w-2 h-2 rounded-full ${
+                            isCurrent ? 'bg-white' : st.color
+                          }`}
+                        />
+                        <span>{st.label}</span>
+                      </div>
+                      {isCurrent && <Check className="w-3.5 h-3.5" />}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {(linkedOpenDeal || onCreateDealFromChat) && (
+                <div className="mt-3 pt-3 border-t border-gray-700/30">
+                  {linkedOpenDeal && onOpenExistingDealInCRM ? (
+                    <button
+                      type="button"
+                      id="btn-right-panel-open-crm-deal"
+                      onClick={() => onOpenExistingDealInCRM(linkedOpenDeal.id)}
+                      className={`w-full py-2 px-3 rounded-lg border text-xs font-semibold flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                        darkMode
+                          ? 'bg-[#111b21] border-[#00a884]/40 text-[#00a884] hover:bg-[#182229]'
+                          : 'bg-emerald-50/70 border-[#00a884]/40 text-[#008f6f] hover:bg-emerald-50'
+                      }`}
+                    >
+                      <span className="truncate">Abrir oportunidade: {linkedOpenDeal.title}</span>
+                      <ChevronRight className="w-3.5 h-3.5 shrink-0" />
+                    </button>
+                  ) : onCreateDealFromChat ? (
+                    <button
+                      type="button"
+                      id="btn-right-panel-create-crm-deal"
+                      onClick={onCreateDealFromChat}
+                      className="w-full py-2 px-3 rounded-lg bg-[#00a884] hover:bg-[#02906f] text-white text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>Criar oportunidade no Funil</span>
+                    </button>
+                  ) : null}
+                </div>
+              )}
+            </>
           )}
         </div>
 
@@ -819,6 +1320,15 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                   channel_id: channelId || contact.channelId,
                   channel_name: channelInfo.displayName,
                   crm_stage: currentStageKey,
+                  ...(activeDeal
+                    ? {
+                        crm_deal_id: activeDeal.id,
+                        crm_pipeline_id: activeDeal.pipelineId,
+                        crm_stage_id: activeDeal.stageId,
+                        crm_deal_value: activeDeal.dealValue,
+                        crm_deal_status: activeDeal.status,
+                      }
+                    : {}),
                   tags: contact.tags.map((t) => t.name),
                   ai_status: contact.aiStatus,
                   coexistence_enabled: contact.coexistenceEnabled,
@@ -830,6 +1340,19 @@ export const RightPanel: React.FC<RightPanelProps> = ({
           )}
         </div>
       </div>
+
+      {/* Modal de transição ganho/perdido consistente com o Kanban */}
+      <CRMStageTransitionModal
+        isOpen={Boolean(pendingTransition)}
+        deal={pendingTransition?.deal || null}
+        targetStage={pendingTransition?.targetStage || null}
+        darkMode={darkMode}
+        isSubmitting={isSavingDeal}
+        onCancel={() => {
+          if (!isSavingDeal) setPendingTransition(null);
+        }}
+        onConfirm={(payload) => void handleConfirmStageTransition(payload)}
+      />
     </div>
   );
 };

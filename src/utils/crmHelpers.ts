@@ -451,3 +451,90 @@ export function formatSupabaseDealError(
   return parts.join(' | ');
 }
 
+/**
+ * Retorna exclusivamente as etapas ativas pertencentes ao funil especificado,
+ * ordenadas por position e createdAt.
+ */
+export function getStagesForDealPipeline(
+  stages: CRMStageItem[],
+  pipelineId?: string | null
+): CRMStageItem[] {
+  if (!pipelineId) return [];
+  return sortStagesByPosition(
+    stages.filter((s) => s.isActive !== false && s.pipelineId === pipelineId)
+  );
+}
+
+/**
+ * Ordena oportunidades de um contato priorizando:
+ * 1) Abertas vinculadas diretamente à conversa atual
+ * 2) Abertas (funil padrão primeiro, depois atualização mais recente)
+ * 3) Fechadas vinculadas diretamente à conversa atual
+ * 4) Demais oportunidades pela atualização mais recente
+ */
+export function sortContactDealsForPanel(
+  deals: CRMDeal[],
+  conversationId?: string | null,
+  pipelines: Array<{ id: string; isDefault?: boolean }> = []
+): CRMDeal[] {
+  const defaultPipelineIds = new Set(
+    pipelines.filter((p) => p.isDefault).map((p) => p.id)
+  );
+
+  const rankDeal = (d: CRMDeal): number => {
+    const matchesConv = Boolean(conversationId && d.conversationId === conversationId);
+    if (d.status === 'open' && matchesConv) return 0;
+    if (d.status === 'open' && defaultPipelineIds.has(d.pipelineId)) return 1;
+    if (d.status === 'open') return 2;
+    if (matchesConv) return 3;
+    return 4;
+  };
+
+  return [...deals].sort((a, b) => {
+    const rankDiff = rankDeal(a) - rankDeal(b);
+    if (rankDiff !== 0) return rankDiff;
+    const dateA = a.updatedAt || a.createdAt || '';
+    const dateB = b.updatedAt || b.createdAt || '';
+    return dateB.localeCompare(dateA);
+  });
+}
+
+/**
+ * Seleciona a oportunidade mais relevante para a conversa atual sem simular registros.
+ */
+export function selectDefaultConversationDeal(
+  deals: CRMDeal[],
+  conversationId?: string | null,
+  pipelines: Array<{ id: string; isDefault?: boolean }> = []
+): CRMDeal | null {
+  if (!deals || deals.length === 0) return null;
+  const sorted = sortContactDealsForPanel(deals, conversationId, pipelines);
+  return sorted[0] || null;
+}
+
+/**
+ * Compara dois valores monetários com tolerância de arredondamento.
+ */
+export function isDealValueDifferent(a: number, b: number): boolean {
+  const numA = Number.isFinite(a) ? a : 0;
+  const numB = Number.isFinite(b) ? b : 0;
+  return Math.abs(numA - numB) > 0.001;
+}
+
+/**
+ * Faz o parse seguro de um valor monetário digitado no formato pt-BR ou decimal.
+ */
+export function parseDealValueInput(raw: string): number | null {
+  const cleaned = raw.trim();
+  if (!cleaned) return 0;
+  // Se houver vírgula e ponto (ex: 1.250,50), remove pontos de milhar e troca vírgula por ponto
+  let normalized = cleaned;
+  if (normalized.includes(',') && normalized.includes('.')) {
+    normalized = normalized.replace(/\./g, '').replace(',', '.');
+  } else {
+    normalized = normalized.replace(',', '.');
+  }
+  const num = Number(normalized);
+  if (!Number.isFinite(num) || num < 0) return null;
+  return Math.round(num * 100) / 100;
+}
