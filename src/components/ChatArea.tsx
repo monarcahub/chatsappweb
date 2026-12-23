@@ -65,6 +65,7 @@ import { TelegramIcon } from './TelegramIcon';
 import { QuickReply } from '../types';
 import { resolveConversationChannelInfo, ChannelSummary } from '../utils/channelDisplay';
 import { QuickRepliesMenu } from './QuickRepliesMenu';
+import { EmojiPickerPopover } from './EmojiPickerPopover';
 import { MetaAdReferralCard } from './MetaAdReferralCard';
 import { extractMetaAdReferral } from '../utils/metaReferral';
 import {
@@ -319,8 +320,11 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   // Floating Toast feedback
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
-  // Attachment menu and modals (Imagem, Documento, Áudio)
+  // Attachment menu, emoji picker and modals (Imagem, Documento, Áudio)
   const [isAttachmentMenuOpen, setIsAttachmentMenuOpen] = useState(false);
+  const [isEmojiPickerOpen, setIsEmojiPickerOpen] = useState(false);
+  const emojiButtonRef = useRef<HTMLButtonElement>(null);
+  const lastCursorRef = useRef<{ start: number; end: number } | null>(null);
   const attachmentMenuRef = useRef<HTMLDivElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
   const documentInputRef = useRef<HTMLInputElement>(null);
@@ -363,6 +367,40 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     document.addEventListener('mousedown', handleClickOutside);
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, [isAttachmentMenuOpen]);
+
+  // Fecha seletor de emojis ao trocar de conversa
+  useEffect(() => {
+    setIsEmojiPickerOpen(false);
+    lastCursorRef.current = null;
+  }, [conversation?.id]);
+
+  const handleInsertEmoji = useCallback((emoji: string) => {
+    const textarea = textareaRef.current;
+    setInputText((prev) => {
+      const start =
+        lastCursorRef.current !== null
+          ? Math.min(lastCursorRef.current.start, prev.length)
+          : prev.length;
+      const end =
+        lastCursorRef.current !== null
+          ? Math.min(lastCursorRef.current.end, prev.length)
+          : start;
+      const next = prev.slice(0, start) + emoji + prev.slice(end);
+      const nextCursor = start + emoji.length;
+      lastCursorRef.current = { start: nextCursor, end: nextCursor };
+
+      setTimeout(() => {
+        if (textareaRef.current && document.activeElement === textareaRef.current) {
+          textareaRef.current.setSelectionRange(nextCursor, nextCursor);
+        } else if (textarea) {
+          textarea.scrollTop = textarea.scrollHeight;
+        }
+      }, 0);
+
+      return next;
+    });
+    setTextSelection(null);
+  }, []);
 
   const showToast = (msg: string) => {
     setToastMessage(msg);
@@ -671,6 +709,8 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     setTextSelection(null);
     setSlashMatch(null);
     setIsSlashMenuDismissed(false);
+    setIsEmojiPickerOpen(false);
+    lastCursorRef.current = null;
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -2452,18 +2492,59 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
         />
         <div className="flex items-center gap-1 text-[#8696a0] pb-1 relative">
           <button
+            ref={emojiButtonRef}
+            id="btn-open-emoji-picker"
             type="button"
-            className={`p-1.5 rounded-full transition-colors ${
-              darkMode ? 'hover:bg-[#374248] text-[#aebac1]' : 'hover:bg-[#e9edef] text-[#54656f]'
+            aria-label="Emojis"
+            aria-expanded={isEmojiPickerOpen}
+            onClick={() => {
+              if (textareaRef.current) {
+                lastCursorRef.current = {
+                  start: textareaRef.current.selectionStart ?? inputText.length,
+                  end: textareaRef.current.selectionEnd ?? inputText.length,
+                };
+              }
+              setIsAttachmentMenuOpen(false);
+              setIsSlashMenuDismissed(true);
+              setIsEmojiPickerOpen((prev) => !prev);
+            }}
+            className={`p-1.5 rounded-full transition-colors cursor-pointer ${
+              isEmojiPickerOpen
+                ? 'bg-[#00a884]/20 text-[#00a884]'
+                : darkMode
+                ? 'hover:bg-[#374248] text-[#aebac1]'
+                : 'hover:bg-[#e9edef] text-[#54656f]'
             }`}
             title="Emojis"
           >
             <Smile className="w-5 h-5" />
           </button>
 
+          <EmojiPickerPopover
+            isOpen={isEmojiPickerOpen}
+            darkMode={darkMode}
+            toggleButtonRef={emojiButtonRef}
+            onSelectEmoji={handleInsertEmoji}
+            onClose={() => {
+              setIsEmojiPickerOpen(false);
+              setTimeout(() => {
+                if (textareaRef.current) {
+                  textareaRef.current.focus();
+                  if (lastCursorRef.current) {
+                    const pos = Math.min(lastCursorRef.current.end, textareaRef.current.value.length);
+                    textareaRef.current.setSelectionRange(pos, pos);
+                  }
+                }
+              }, 0);
+            }}
+          />
+
           <button
             type="button"
-            onClick={() => setIsAttachmentMenuOpen((prev) => !prev)}
+            onClick={() => {
+              setIsEmojiPickerOpen(false);
+              setIsAttachmentMenuOpen((prev) => !prev);
+            }}
             className={`p-1.5 rounded-full transition-all cursor-pointer ${
               isAttachmentMenuOpen
                 ? 'bg-[#00a884]/20 text-[#00a884]'
@@ -2600,6 +2681,10 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
             value={inputText}
             onChange={(e) => {
               const nextVal = e.target.value;
+              lastCursorRef.current = {
+                start: e.target.selectionStart ?? nextVal.length,
+                end: e.target.selectionEnd ?? nextVal.length,
+              };
               setInputText(nextVal);
               updateSelectionState();
               evaluateSlashTrigger(
@@ -2611,6 +2696,10 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
             }}
             onClick={(e) => {
               const target = e.currentTarget;
+              lastCursorRef.current = {
+                start: target.selectionStart ?? target.value.length,
+                end: target.selectionEnd ?? target.value.length,
+              };
               evaluateSlashTrigger(
                 target.value,
                 target.selectionStart ?? target.value.length,
@@ -2618,8 +2707,27 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                 false
               );
             }}
-            onSelect={updateSelectionState}
+            onBlur={(e) => {
+              const target = e.currentTarget;
+              lastCursorRef.current = {
+                start: target.selectionStart ?? target.value.length,
+                end: target.selectionEnd ?? target.value.length,
+              };
+            }}
+            onSelect={(e) => {
+              const target = e.currentTarget;
+              lastCursorRef.current = {
+                start: target.selectionStart ?? target.value.length,
+                end: target.selectionEnd ?? target.value.length,
+              };
+              updateSelectionState();
+            }}
             onKeyUp={(e) => {
+              const target = e.currentTarget;
+              lastCursorRef.current = {
+                start: target.selectionStart ?? target.value.length,
+                end: target.selectionEnd ?? target.value.length,
+              };
               updateSelectionState();
               if (
                 e.key === 'ArrowUp' ||
@@ -2630,7 +2738,6 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
               ) {
                 return;
               }
-              const target = e.currentTarget;
               evaluateSlashTrigger(
                 target.value,
                 target.selectionStart ?? target.value.length,
