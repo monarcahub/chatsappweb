@@ -223,7 +223,7 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
   };
 
   const [searchTerm, setSearchTerm] = useState('');
-  const [selectedFilter, setSelectedFilter] = useState<'all' | 'unread' | 'favorites' | 'groups'>('all');
+  const [selectedFilter, setSelectedFilter] = useState<'all' | 'unread' | 'human' | 'favorites' | 'groups'>('all');
   const [activeRailTab, setActiveRailTab] = useState<NavRailTab>('chats');
   const [selectedChannel, setSelectedChannel] = useState<string>('all');
   const [isRightPanelOpen, setIsRightPanelOpen] = useState(false);

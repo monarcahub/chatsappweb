@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect, useMemo } from 'react';
+import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react';
 import { 
   Search, 
   Pin, 
@@ -57,8 +57,8 @@ interface SidebarProps {
   onSelectConversation: (id: string) => void;
   searchTerm: string;
   onSearchChange: (val: string) => void;
-  selectedFilter: 'all' | 'unread' | 'favorites' | 'groups';
-  onFilterChange: (filter: 'all' | 'unread' | 'favorites' | 'groups') => void;
+  selectedFilter: 'all' | 'unread' | 'human' | 'favorites' | 'groups';
+  onFilterChange: (filter: 'all' | 'unread' | 'human' | 'favorites' | 'groups') => void;
   selectedChannel: 'all' | ChannelType | string;
   onChannelChange: (channel: 'all' | ChannelType | string) => void;
   isMobileMode: boolean;
@@ -320,8 +320,51 @@ export const Sidebar: React.FC<SidebarProps> = ({
   // Lista base a ser filtrada
   const baseConversations = isViewingArchived ? archivedConversations : activeConversations;
 
+  const matchesSelectedChannel = useCallback(
+    (conv: Conversation): boolean => {
+      if (selectedChannel === 'all') return true;
+      const targetChannel = connectedChannelsList.find(
+        (c) => c.id === selectedChannel || c.name === selectedChannel
+      );
+
+      if (targetChannel) {
+        const matchId = Boolean(
+          conv.channelId &&
+            (conv.channelId === targetChannel.id || conv.channelId === targetChannel.name)
+        );
+        const matchContactId = Boolean(
+          conv.contact?.channelId &&
+            (conv.contact.channelId === targetChannel.id ||
+              conv.contact.channelId === targetChannel.name)
+        );
+
+        // Se só houver 1 canal daquele tipo conectado, associa as conversas daquele tipo
+        const sameTypeCount = connectedChannelsList.filter(
+          (c) => c.type === targetChannel.type
+        ).length;
+        const matchFallbackType =
+          sameTypeCount === 1 && conv.contact?.channel === targetChannel.type;
+
+        return matchId || matchContactId || matchFallbackType;
+      }
+
+      // Caso selectedChannel seja um tipo genérico legado ('whatsapp', 'instagram'...)
+      return (
+        conv.contact?.channel === selectedChannel || conv.channelId === selectedChannel
+      );
+    },
+    [selectedChannel, connectedChannelsList]
+  );
+
   // Counters for filter chips (apenas conversas ativas normais)
   const totalUnread = activeConversations.reduce((acc, c) => acc + c.unreadCount, 0);
+  const totalHuman = useMemo(
+    () =>
+      activeConversations.filter(
+        (c) => c.status === 'human' && matchesSelectedChannel(c)
+      ).length,
+    [activeConversations, matchesSelectedChannel]
+  );
 
   // Contagem de conversas não lidas por canal individual
   const unreadCountByChannel = useMemo(() => {
@@ -374,31 +417,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const filteredConversations = baseConversations.filter((conv) => {
     if (!isViewingArchived) {
       // Channel filter por canal individual ou tipo
-      if (selectedChannel !== 'all') {
-        const targetChannel = connectedChannelsList.find(
-          (c) => c.id === selectedChannel || c.name === selectedChannel
-        );
-
-        if (targetChannel) {
-          const matchId = Boolean(conv.channelId && (conv.channelId === targetChannel.id || conv.channelId === targetChannel.name));
-          const matchContactId = Boolean(conv.contact?.channelId && (
-            conv.contact.channelId === targetChannel.id || 
-            conv.contact.channelId === targetChannel.name
-          ));
-          
-          // Se só houver 1 canal daquele tipo conectado, podemos associar as conversas daquele tipo
-          const sameTypeCount = connectedChannelsList.filter((c) => c.type === targetChannel.type).length;
-          const matchFallbackType = sameTypeCount === 1 && conv.contact?.channel === targetChannel.type;
-
-          if (!matchId && !matchContactId && !matchFallbackType) {
-            return false;
-          }
-        } else {
-          // Caso selectedChannel seja um tipo genérico legado ('whatsapp', 'instagram'...)
-          if (conv.contact?.channel !== selectedChannel && conv.channelId !== selectedChannel) {
-            return false;
-          }
-        }
+      if (!matchesSelectedChannel(conv)) {
+        return false;
       }
 
       // CRM Stage filter
@@ -416,6 +436,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
       // Status / Category filter
       if (selectedFilter === 'unread' && conv.unreadCount === 0) return false;
+      if (selectedFilter === 'human' && conv.status !== 'human') return false;
       if (selectedFilter === 'favorites' && !conv.isFavorite) return false;
       if (selectedFilter === 'groups' && !conv.isGroup) return false;
     }
@@ -1080,7 +1101,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
       )}
 
-      {/* Filter Chips ("Tudo", "Não lidas", "Favoritas", "Grupos", "Arquivadas") */}
+      {/* Filter Chips ("Tudo", "Não lidas", "⚠️ Humano", "Favoritas", "Grupos", "Arquivadas") */}
       <div className="px-3 py-1.5 flex items-center gap-2 overflow-x-auto no-scrollbar">
         <button
           id="filter-all"
@@ -1121,6 +1142,36 @@ export const Sidebar: React.FC<SidebarProps> = ({
               }`}
             >
               {totalUnread}
+            </span>
+          )}
+        </button>
+
+        <button
+          id="filter-human"
+          onClick={() => {
+            setIsViewingArchived(false);
+            onFilterChange('human');
+          }}
+          className={`px-3 py-1 rounded-full text-xs font-medium transition-colors flex items-center gap-1 shrink-0 cursor-pointer ${
+            selectedFilter === 'human' && !isViewingArchived
+              ? 'bg-amber-500 text-white font-semibold shadow-xs'
+              : darkMode
+              ? 'bg-[#202c33] text-amber-400 border border-amber-500/25 hover:bg-[#374248]'
+              : 'bg-amber-50 text-amber-700 border border-amber-200 hover:bg-amber-100'
+          }`}
+          title="Filtrar conversas em atendimento humano"
+        >
+          <span>⚠️ Humano</span>
+          {totalHuman > 0 && (
+            <span
+              id="filter-human-count"
+              className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold tabular-nums ${
+                selectedFilter === 'human' && !isViewingArchived
+                  ? 'bg-white text-amber-600'
+                  : 'bg-amber-500 text-[#111b21]'
+              }`}
+            >
+              {totalHuman}
             </span>
           )}
         </button>
