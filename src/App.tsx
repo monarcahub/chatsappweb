@@ -188,6 +188,9 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
     isConnectedToSupabase,
     realtimeLatencyMs,
     reloadSupabaseData,
+    lastCustomerInteractionByConv,
+    windowSnapshotsByConv,
+    windowLoadingByConv,
   } = useSupabaseChat(null, currentAccount?.id || '', user, availableAccounts);
 
   const {
@@ -1153,9 +1156,28 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
               messages={currentMessages}
               onSendMessage={(text, contentType, mediaUrl, metadata) => {
                 if (selectedConversation) {
-                  sendMessage(selectedConversation.id, text, contentType, mediaUrl, metadata);
+                  return sendMessage(selectedConversation.id, text, contentType, mediaUrl, metadata);
                 }
               }}
+              lastCustomerInteractionAtMs={
+                selectedConversation &&
+                Object.prototype.hasOwnProperty.call(
+                  lastCustomerInteractionByConv,
+                  selectedConversation.id
+                )
+                  ? lastCustomerInteractionByConv[selectedConversation.id]
+                  : undefined
+              }
+              windowSnapshot={
+                selectedConversation
+                  ? windowSnapshotsByConv[selectedConversation.id]
+                  : undefined
+              }
+              isWindowLoading={
+                selectedConversation
+                  ? Boolean(windowLoadingByConv[selectedConversation.id])
+                  : false
+              }
               onToggleRightPanel={handleToggleCRM}
               isRightPanelOpen={isRightPanelOpen}
               onBackToConversations={handleBackToConversations}

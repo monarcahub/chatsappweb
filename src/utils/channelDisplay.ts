@@ -7,6 +7,18 @@ export interface ChannelSummary {
   name?: string;
   type?: ChannelType;
   is_active?: boolean;
+  /** Metadados sanitizados de provedor (sem tokens/credenciais). */
+  api_type?: string | null;
+  api_type_camel?: string | null;
+  provider?: string | null;
+  instance_name?: string | null;
+  instance_name_camel?: string | null;
+  coexistence_enabled?: boolean | string | null;
+  coexistence_enabled_camel?: boolean | string | null;
+  phone_number_id?: string | null;
+  phone_number_id_camel?: string | null;
+  waba_id?: string | null;
+  waba_id_camel?: string | null;
   config?: Record<string, any>;
 }
 

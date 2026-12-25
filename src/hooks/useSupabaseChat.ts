@@ -23,6 +23,20 @@ import {
   playOutgoingNotificationSound,
   showDesktopNotification,
 } from '../utils/notifications';
+import {
+  WHATSAPP_CHANNEL_UNKNOWN_MESSAGE,
+  WHATSAPP_WINDOW_CACHE_TTL_MS,
+  WHATSAPP_WINDOW_EXPIRED_MESSAGE,
+  WhatsAppChannelClassification,
+  WhatsAppWindowSnapshot,
+  calculateWhatsAppWindowState,
+  classifyWhatsAppChannel,
+  extractOriginalInteractionTimestampMs,
+  getLatestEligibleInteractionMs,
+  isEligibleWindowInteraction,
+  isMetaApprovedTemplateSend,
+  parseMetaTimestampMs,
+} from '../utils/whatsappWindow';
 
 const ARCHIVED_STORAGE_KEY = 'chatsapp_archived_conv_ids';
 const TAGS_STORAGE_KEY = 'chatsapp_custom_tags_v1';
@@ -121,6 +135,10 @@ const CONVERSATION_SELECT_QUERY = `
             type
           )
         `;
+
+// Projeção estritamente sanitizada: nunca seleciona channels.config completo (tokens/credenciais).
+const SANITIZED_CHANNEL_PROVIDER_SELECT =
+  'id, account_id, name, type, api_type:config->>api_type, api_type_camel:config->>apiType, phone_number_id:config->>phone_number_id, phone_number_id_camel:config->>phoneNumberId';
 
 const buildAccountRealtimeFilter = (
   accountId: string,
@@ -506,11 +524,95 @@ export function useSupabaseChat(
     deletedConvSeqRef.current.clear();
     deletedMsgSeqRef.current.clear();
     latestConvMsgMetaRef.current.clear();
+    lastCustomerInteractionRef.current = {};
+    windowSnapshotsRef.current = {};
+    windowRealtimeSeqRef.current = {};
+    windowFetchInFlightRef.current.clear();
+    setLastCustomerInteractionByConv({});
+    setWindowSnapshotsByConv({});
+    setWindowLoadingByConv({});
     setConversations([]);
     setMessages({});
     setSelectedId(null);
     hasInitializedSelectionRef.current = false;
   }, [contextKey]);
+
+  // Controle centralizado da janela de atendimento de 24h (API Oficial da Meta)
+  const [lastCustomerInteractionByConv, setLastCustomerInteractionByConv] = useState<
+    Record<string, number | null>
+  >({});
+  const [windowSnapshotsByConv, setWindowSnapshotsByConv] = useState<
+    Record<string, WhatsAppWindowSnapshot>
+  >({});
+  const [windowLoadingByConv, setWindowLoadingByConv] = useState<Record<string, boolean>>({});
+  const lastCustomerInteractionRef = useRef<Record<string, number | null>>({});
+  const windowSnapshotsRef = useRef<Record<string, WhatsAppWindowSnapshot>>({});
+  const windowRealtimeSeqRef = useRef<Record<string, number>>({});
+  const windowEventCounterRef = useRef<number>(0);
+  const windowRpcUnavailableRef = useRef<boolean>(false);
+  const windowFetchInFlightRef = useRef<Map<string, Promise<WhatsAppWindowSnapshot | null>>>(
+    new Map()
+  );
+
+  const commitWindowSnapshot = useCallback(
+    (convId: string, snapshot: WhatsAppWindowSnapshot) => {
+      if (!convId) return;
+      windowSnapshotsRef.current = {
+        ...windowSnapshotsRef.current,
+        [convId]: snapshot,
+      };
+      setWindowSnapshotsByConv((prev) => ({
+        ...prev,
+        [convId]: snapshot,
+      }));
+      const prevTs = Object.prototype.hasOwnProperty.call(lastCustomerInteractionRef.current, convId)
+        ? lastCustomerInteractionRef.current[convId]
+        : undefined;
+      if (prevTs !== snapshot.lastInteractionAtMs) {
+        lastCustomerInteractionRef.current = {
+          ...lastCustomerInteractionRef.current,
+          [convId]: snapshot.lastInteractionAtMs,
+        };
+        setLastCustomerInteractionByConv((prev) => ({
+          ...prev,
+          [convId]: snapshot.lastInteractionAtMs,
+        }));
+      }
+    },
+    []
+  );
+
+  const setEligibleInteractionForConv = useCallback(
+    (convId: string, nextTs: number | null, mode: 'max' | 'replace' = 'max') => {
+      if (!convId) return;
+      const prevMap = lastCustomerInteractionRef.current;
+      const hasPrev = Object.prototype.hasOwnProperty.call(prevMap, convId);
+      const prevTs = hasPrev ? prevMap[convId] : undefined;
+
+      let resolvedTs: number | null;
+      if (mode === 'replace') {
+        resolvedTs = nextTs;
+      } else if (nextTs === null) {
+        resolvedTs = prevTs ?? null;
+      } else if (typeof prevTs === 'number') {
+        resolvedTs = Math.max(prevTs, nextTs);
+      } else {
+        resolvedTs = nextTs;
+      }
+
+      if (hasPrev && prevTs === resolvedTs) return;
+      lastCustomerInteractionRef.current = {
+        ...prevMap,
+        [convId]: resolvedTs,
+      };
+      setLastCustomerInteractionByConv((prev) =>
+        Object.prototype.hasOwnProperty.call(prev, convId) && prev[convId] === resolvedTs
+          ? prev
+          : { ...prev, [convId]: resolvedTs }
+      );
+    },
+    []
+  );
 
   // Ref para acompanhar selectedId, conversations e messages em callbacks assíncronos
   const selectedIdRef = useRef<string | null>(selectedId);
@@ -793,6 +895,17 @@ export function useSupabaseChat(
               });
             }
 
+            // Atualiza em memória apenas quando ainda não há snapshot autoritativo do Supabase (RPC)
+            const existingSnap = windowSnapshotsRef.current[convId];
+            if (!existingSnap || existingSnap.source === 'memory') {
+              const refNowMs =
+                Date.now() + (windowSnapshotsRef.current[convId]?.serverNowOffsetMs ?? 0);
+              const latestEligibleFromHistory = getLatestEligibleInteractionMs(formatted, refNowMs);
+              if (latestEligibleFromHistory !== null) {
+                setEligibleInteractionForConv(convId, latestEligibleFromHistory, 'max');
+              }
+            }
+
             setMessages((prev) => {
               const currentList = prev[convId] || [];
               // Compara tamanho, IDs, status, mídia e conteúdo para refletir atualizações ('sent' -> 'delivered' -> 'read')
@@ -856,12 +969,406 @@ export function useSupabaseChat(
 
   loadMessagesRef.current = loadMessagesForConversation;
 
-  // Monitora mudança na conversa selecionada para puxar o histórico da tabela 'messages'
+  const resolveChannelForWindowCheck = useCallback(
+    async (
+      convId: string,
+      explicitChannelId?: string | null,
+      explicitAccountId?: string | null
+    ): Promise<any | null> => {
+      const conv = conversationsRef.current.find((c) => c.id === convId);
+      const targetChannelId =
+        explicitChannelId || conv?.channelId || conv?.contact?.channelId || '';
+      const targetAccountId = explicitAccountId || conv?.accountId || '';
+
+      if (targetChannelId) {
+        const cached = channelsMapRef.current.get(targetChannelId);
+        const cachedClassification = cached ? classifyWhatsAppChannel(cached, cached.type) : 'unknown';
+        if (cached && cachedClassification !== 'unknown') {
+          return cached;
+        }
+        if (isSupabaseConfigured && UUID_REGEX.test(targetChannelId)) {
+          try {
+            // Consulta estritamente metadados sanitizados (nunca lê tokens/credenciais de channels.config)
+            let chQuery = supabase
+              .from('channels')
+              .select(SANITIZED_CHANNEL_PROVIDER_SELECT)
+              .eq('id', targetChannelId);
+            if (targetAccountId && targetAccountId !== 'all' && UUID_REGEX.test(targetAccountId)) {
+              chQuery = chQuery.eq('account_id', targetAccountId);
+            } else if (allowedAccountIdsRef.current.length > 0) {
+              chQuery = chQuery.in('account_id', allowedAccountIdsRef.current);
+            }
+            const { data: chData } = await chQuery.maybeSingle();
+            if (chData) {
+              const merged = cached ? { ...cached, ...chData } : chData;
+              channelsMapRef.current.set((chData as any).id, merged);
+              return merged;
+            }
+          } catch {
+            // Mantém classificação 'unknown' caso a leitura sanitizada falhe
+          }
+        }
+        return cached || null;
+      }
+
+      return null;
+    },
+    []
+  );
+
+  const isSnapshotFreshAndSafe = useCallback(
+    (snap: WhatsAppWindowSnapshot | undefined, forSend: boolean): boolean => {
+      if (!snap) return false;
+      const ageMs = Date.now() - snap.checkedAtMs;
+      if (ageMs >= WHATSAPP_WINDOW_CACHE_TTL_MS) return false;
+      if (snap.channelClassification === 'unknown') return false;
+      if (!snap.isApplicable) return true;
+      if (forSend) {
+        const syncedNowMs = Date.now() + snap.serverNowOffsetMs;
+        const expiresAt =
+          snap.expiresAtMs ??
+          (snap.lastInteractionAtMs !== null
+            ? snap.lastInteractionAtMs + 24 * 60 * 60 * 1000
+            : null);
+        // Se estiver expirada ou prestes a expirar (< 60s), revalida no Supabase antes de bloquear/enviar
+        if (expiresAt === null || expiresAt - syncedNowMs <= WHATSAPP_WINDOW_CACHE_TTL_MS) {
+          return false;
+        }
+      }
+      return true;
+    },
+    []
+  );
+
+  const refreshWhatsAppWindow = useCallback(
+    async (
+      convId: string,
+      options?: {
+        channelId?: string | null;
+        accountId?: string | null;
+        force?: boolean;
+        forSend?: boolean;
+      }
+    ): Promise<WhatsAppWindowSnapshot | null> => {
+      if (!convId || !isSupabaseConfigured || !UUID_REGEX.test(convId)) {
+        const conv = conversationsRef.current.find((c) => c.id === convId);
+        const channelClassification = classifyWhatsAppChannel(
+          conv?.channelId ? channelsMapRef.current.get(conv.channelId) : null,
+          conv?.contact?.channel
+        );
+        const fallback = getLatestEligibleInteractionMs(messagesRef.current[convId] || []);
+        const seq = ++windowEventCounterRef.current;
+        const snap: WhatsAppWindowSnapshot = {
+          channelClassification,
+          isApplicable: channelClassification === 'meta_official',
+          lastInteractionAtMs: fallback,
+          expiresAtMs: fallback !== null ? fallback + 24 * 60 * 60 * 1000 : null,
+          serverNowOffsetMs: 0,
+          source: 'memory',
+          checkedAtMs: Date.now(),
+          seq,
+        };
+        commitWindowSnapshot(convId, snap);
+        return snap;
+      }
+
+      // Evita consultas redundantes ao Supabase quando o cache sanitizado está válido (TTL 60s)
+      if (!options?.force) {
+        const cachedSnap = windowSnapshotsRef.current[convId];
+        if (isSnapshotFreshAndSafe(cachedSnap, Boolean(options?.forSend))) {
+          return cachedSnap;
+        }
+      }
+
+      const myEpoch = accountEpochRef.current;
+      const existingFlight = windowFetchInFlightRef.current.get(convId);
+      if (existingFlight && !options?.force) {
+        return existingFlight;
+      }
+
+      const run = (async (): Promise<WhatsAppWindowSnapshot | null> => {
+        setWindowLoadingByConv((prev) => (prev[convId] ? prev : { ...prev, [convId]: true }));
+        const fetchStartSeq = windowRealtimeSeqRef.current[convId] || 0;
+        try {
+          await ensureSupabaseConfig();
+          if (myEpoch !== accountEpochRef.current || !isSupabaseConfigured) return null;
+
+          const conv = conversationsRef.current.find((c) => c.id === convId);
+          const cachedResolvedAcc = resolvedConvAccountRef.current.get(convId)?.accountId;
+          let scopedAccountId =
+            options?.accountId && UUID_REGEX.test(options.accountId)
+              ? options.accountId
+              : conv?.accountId && conv.accountId !== 'all' && UUID_REGEX.test(conv.accountId)
+              ? conv.accountId
+              : cachedResolvedAcc && cachedResolvedAcc !== 'all' && UUID_REGEX.test(cachedResolvedAcc)
+              ? cachedResolvedAcc
+              : currentAccountId !== 'all' && UUID_REGEX.test(currentAccountId)
+              ? currentAccountId
+              : null;
+          let resolvedChannelIdHint = options?.channelId ?? conv?.channelId ?? null;
+
+          // Garante conversation_id e account_id reais antes de chamar a RPC (sem enviar p_account_id nulo)
+          if (!scopedAccountId) {
+            try {
+              let convLookup = supabase
+                .from('conversations')
+                .select('account_id, channel_id')
+                .eq('id', convId);
+              if (allowedAccountIdsRef.current.length > 0) {
+                convLookup = convLookup.in('account_id', allowedAccountIdsRef.current);
+              }
+              const { data: convRow } = await convLookup.maybeSingle();
+              if (myEpoch !== accountEpochRef.current) return null;
+              if (convRow?.account_id && UUID_REGEX.test(String(convRow.account_id))) {
+                scopedAccountId = String(convRow.account_id);
+              }
+              if (!resolvedChannelIdHint && convRow?.channel_id) {
+                resolvedChannelIdHint = String(convRow.channel_id);
+              }
+            } catch {
+              // Mantém scopedAccountId nulo -> bloqueio seguro (unknown)
+            }
+          }
+
+          if (!scopedAccountId || !UUID_REGEX.test(scopedAccountId)) {
+            const snap: WhatsAppWindowSnapshot = {
+              channelClassification: 'unknown',
+              isApplicable: false,
+              lastInteractionAtMs: null,
+              expiresAtMs: null,
+              serverNowOffsetMs: 0,
+              source: 'memory',
+              checkedAtMs: Date.now(),
+              seq: ++windowEventCounterRef.current,
+            };
+            commitWindowSnapshot(convId, snap);
+            return snap;
+          }
+
+          // Evita RPC desnecessária quando o canal já é sabidamente não-WhatsApp (IG/TG/Webchat) ou não oficial
+          const knownChannel =
+            (resolvedChannelIdHint && channelsMapRef.current.get(resolvedChannelIdHint)) ||
+            (conv?.channelId && channelsMapRef.current.get(conv.channelId)) ||
+            null;
+          const preliminaryClass = classifyWhatsAppChannel(knownChannel, conv?.contact?.channel);
+          if (preliminaryClass === 'not_whatsapp' || preliminaryClass === 'non_official') {
+            const snap: WhatsAppWindowSnapshot = {
+              channelClassification: preliminaryClass,
+              isApplicable: false,
+              lastInteractionAtMs: null,
+              expiresAtMs: null,
+              serverNowOffsetMs: 0,
+              source: 'memory',
+              checkedAtMs: Date.now(),
+              seq: ++windowEventCounterRef.current,
+            };
+            commitWindowSnapshot(convId, snap);
+            return snap;
+          }
+
+          let resolvedSnapshot: WhatsAppWindowSnapshot | null = null;
+          let rpcHandled = false;
+
+          // 1. Prioriza RPC centralizada check_whatsapp_24h_window (fonte única de verdade; nunca expõe channels.config)
+          if (!windowRpcUnavailableRef.current) {
+            try {
+              const { data: rpcData, error: rpcError } = await supabase.rpc(
+                'check_whatsapp_24h_window',
+                {
+                  p_conversation_id: convId,
+                  p_account_id: scopedAccountId,
+                }
+              );
+
+              if (myEpoch !== accountEpochRef.current) return null;
+
+              if (rpcError) {
+                const code = String((rpcError as any).code || '');
+                const msg = String(rpcError.message || '').toLowerCase();
+                if (
+                  code === '42883' ||
+                  code === 'PGRST202' ||
+                  msg.includes('could not find the function') ||
+                  msg.includes('does not exist')
+                ) {
+                  windowRpcUnavailableRef.current = true;
+                }
+              } else if (rpcData) {
+                const row = Array.isArray(rpcData) ? rpcData[0] : rpcData;
+                if (row && typeof row === 'object') {
+                  rpcHandled = true;
+                  const r = row as any;
+                  const serverProvider = String(r.channel_provider ?? r.channelProvider ?? '')
+                    .trim()
+                    .toLowerCase();
+                  const reason = String(r.reason ?? '').trim().toLowerCase();
+                  const isApplicable = Boolean(r.is_applicable ?? r.isApplicable);
+                  let channelClassification: WhatsAppChannelClassification;
+
+                  if (
+                    serverProvider === 'meta_official' ||
+                    serverProvider === 'non_official' ||
+                    serverProvider === 'not_whatsapp' ||
+                    serverProvider === 'unknown'
+                  ) {
+                    channelClassification = serverProvider;
+                  } else if (isApplicable) {
+                    channelClassification = 'meta_official';
+                  } else if (reason === 'not_whatsapp') {
+                    channelClassification = 'not_whatsapp';
+                  } else if (reason === 'non_official_whatsapp') {
+                    channelClassification = 'non_official';
+                  } else {
+                    channelClassification = 'unknown';
+                  }
+
+                  const serverNowMs = parseMetaTimestampMs(r.server_now ?? r.serverNow);
+                  const referenceNowMs = serverNowMs ?? Date.now();
+                  const serverNowOffsetMs = serverNowMs !== null ? serverNowMs - Date.now() : 0;
+                  // Descarta timestamps futuros ou inválidos mesmo no retorno da RPC
+                  const lastTs = parseMetaTimestampMs(
+                    r.last_interaction_at ?? r.lastInteractionAt,
+                    referenceNowMs
+                  );
+                  const rawExpiresAtMs = parseMetaTimestampMs(r.expires_at ?? r.expiresAt);
+                  const expiresAtMs =
+                    lastTs === null
+                      ? null
+                      : rawExpiresAtMs !== null &&
+                        rawExpiresAtMs > lastTs &&
+                        rawExpiresAtMs <= referenceNowMs + 24 * 60 * 60 * 1000
+                      ? rawExpiresAtMs
+                      : lastTs + 24 * 60 * 60 * 1000;
+
+                  resolvedSnapshot = {
+                    channelClassification,
+                    isApplicable: channelClassification === 'meta_official',
+                    lastInteractionAtMs: lastTs,
+                    expiresAtMs,
+                    serverNowOffsetMs,
+                    source: 'rpc',
+                    checkedAtMs: Date.now(),
+                    seq: ++windowEventCounterRef.current,
+                  };
+                }
+              }
+            } catch {
+              // Mantém fallback sanitizado apenas se RPC estiver indisponível
+            }
+          }
+
+          // 2. Fallback sanitizado caso a RPC ainda não esteja instalada no Supabase
+          if (!rpcHandled) {
+            const channelObj = await resolveChannelForWindowCheck(
+              convId,
+              options?.channelId,
+              scopedAccountId
+            );
+            if (myEpoch !== accountEpochRef.current) return null;
+
+            const channelClassification = classifyWhatsAppChannel(
+              channelObj,
+              conv?.contact?.channel
+            );
+
+            if (channelClassification !== 'meta_official') {
+              resolvedSnapshot = {
+                channelClassification,
+                isApplicable: false,
+                lastInteractionAtMs: null,
+                expiresAtMs: null,
+                serverNowOffsetMs: 0,
+                source: 'fallback_query',
+                checkedAtMs: Date.now(),
+                seq: ++windowEventCounterRef.current,
+              };
+            } else {
+              // Mesmo escopo da RPC: inclui mensagens do cliente E chamadas elegíveis (inclusive outbound aceitas)
+              let msgQuery = supabase
+                .from('messages')
+                .select('id, sender_type, content_type, metadata, created_at')
+                .eq('conversation_id', convId)
+                .or('sender_type.in.(customer,contact),content_type.in.(call,voice_call)')
+                .order('created_at', { ascending: false })
+                .limit(100);
+
+              if (scopedAccountId) {
+                msgQuery = msgQuery.eq('account_id', scopedAccountId);
+              } else if (allowedAccountIdsRef.current.length > 0) {
+                msgQuery = msgQuery.in('account_id', allowedAccountIdsRef.current);
+              }
+
+              const { data: rows, error: rowsErr } = await msgQuery;
+              if (myEpoch !== accountEpochRef.current) return null;
+              const lastTs =
+                !rowsErr && Array.isArray(rows)
+                  ? getLatestEligibleInteractionMs(rows as any[], Date.now())
+                  : null;
+              resolvedSnapshot = {
+                channelClassification: 'meta_official',
+                isApplicable: true,
+                lastInteractionAtMs: lastTs,
+                expiresAtMs: lastTs !== null ? lastTs + 24 * 60 * 60 * 1000 : null,
+                serverNowOffsetMs: 0,
+                source: 'fallback_query',
+                checkedAtMs: Date.now(),
+                seq: ++windowEventCounterRef.current,
+              };
+            }
+          }
+
+          if (!resolvedSnapshot) return null;
+
+          // Preserva apenas evento Realtime ocorrido APÓS o início desta requisição
+          const currentRealtimeSeq = windowRealtimeSeqRef.current[convId] || 0;
+          const currentCachedTs = lastCustomerInteractionRef.current[convId] ?? null;
+          if (
+            resolvedSnapshot.isApplicable &&
+            currentRealtimeSeq > fetchStartSeq &&
+            currentCachedTs !== null &&
+            (resolvedSnapshot.lastInteractionAtMs === null ||
+              currentCachedTs > resolvedSnapshot.lastInteractionAtMs)
+          ) {
+            resolvedSnapshot = {
+              ...resolvedSnapshot,
+              lastInteractionAtMs: currentCachedTs,
+              expiresAtMs: currentCachedTs + 24 * 60 * 60 * 1000,
+              source: 'realtime',
+            };
+          }
+
+          commitWindowSnapshot(convId, resolvedSnapshot);
+          return resolvedSnapshot;
+        } finally {
+          if (windowFetchInFlightRef.current.get(convId) === run) {
+            windowFetchInFlightRef.current.delete(convId);
+          }
+          if (myEpoch === accountEpochRef.current) {
+            setWindowLoadingByConv((prev) =>
+              prev[convId] ? { ...prev, [convId]: false } : prev
+            );
+          }
+        }
+      })();
+
+      windowFetchInFlightRef.current.set(convId, run);
+      return run;
+    },
+    [
+      commitWindowSnapshot,
+      currentAccountId,
+      isSnapshotFreshAndSafe,
+      resolveChannelForWindowCheck,
+    ]
+  );
+
+  // Monitora mudança na conversa selecionada para puxar histórico e validar janela de 24h (com cache TTL)
   useEffect(() => {
     if (selectedId) {
       loadMessagesForConversation(selectedId);
+      void refreshWhatsAppWindow(selectedId);
     }
-  }, [selectedId, loadMessagesForConversation]);
+  }, [selectedId, loadMessagesForConversation, refreshWhatsAppWindow]);
 
   // Conversor compartilhado entre loadSupabaseData e fetchAndUpsertSingleConversation,
   // com proteção por sequência monotônica contra regressões de snapshots antigos em voo
@@ -1239,7 +1746,7 @@ export function useSupabaseChat(
           try {
             let channelsQuery = supabase
               .from('channels')
-              .select('id, name, type');
+              .select('id, account_id, name, type');
             if (myAccountId === 'all') {
               channelsQuery = channelsQuery.in('account_id', myAllowedAccountIds);
             } else {
@@ -1250,7 +1757,8 @@ export function useSupabaseChat(
             if (allChannels) {
               for (const ch of allChannels) {
                 channelsMap.set(ch.id, ch);
-                channelsMapRef.current.set(ch.id, ch);
+                const prevCh = channelsMapRef.current.get(ch.id);
+                channelsMapRef.current.set(ch.id, prevCh ? { ...prevCh, ...ch } : ch);
               }
             }
           } catch (err) {
@@ -1414,7 +1922,9 @@ export function useSupabaseChat(
           let fallbackChannel: any = cachedChannel;
           const joinChannel = row.channels as any;
           if (joinChannel?.id && (joinChannel?.name || joinChannel?.type)) {
+            const prevCh = channelsMapRef.current.get(joinChannel.id);
             channelsMapRef.current.set(joinChannel.id, {
+              ...(prevCh || {}),
               id: joinChannel.id,
               name: joinChannel.name || cachedChannel?.name,
               type: joinChannel.type || cachedChannel?.type,
@@ -1427,7 +1937,7 @@ export function useSupabaseChat(
           ) {
             let chQuery = supabase
               .from('channels')
-              .select('id, name, type')
+              .select('id, account_id, name, type')
               .eq('id', row.channel_id);
             if (myAccountId === 'all') {
               chQuery = chQuery.in('account_id', myAllowedIds);
@@ -1437,8 +1947,9 @@ export function useSupabaseChat(
             const { data: chData } = await chQuery.maybeSingle();
             if (expectedEpoch !== accountEpochRef.current) return;
             if (chData) {
-              fallbackChannel = chData;
-              channelsMapRef.current.set(chData.id, chData);
+              const prevCh = channelsMapRef.current.get(chData.id);
+              fallbackChannel = prevCh ? { ...prevCh, ...chData } : chData;
+              channelsMapRef.current.set(chData.id, fallbackChannel);
             }
           }
 
@@ -1999,6 +2510,45 @@ export function useSupabaseChat(
           const isFromPhysicalOrAgent =
             formattedMessage.senderType === 'coexistence_mobile' ||
             formattedMessage.senderType === 'agent';
+
+          // Atualiza imediatamente a janela de 24h via Realtime para mensagens/chamadas elegíveis do cliente
+          const windowReferenceNowMs =
+            Date.now() + (windowSnapshotsRef.current[convId]?.serverNowOffsetMs ?? 0);
+          const windowCandidate = {
+            sender_type: newMsg.sender_type,
+            senderType: formattedMessage.senderType,
+            content_type: newMsg.content_type,
+            contentType: formattedMessage.contentType,
+            created_at: newMsg.created_at,
+            createdAt: formattedMessage.createdAt,
+            metadata: newMsg.metadata ?? formattedMessage.metadata,
+          };
+          if (isEligibleWindowInteraction(windowCandidate, windowReferenceNowMs)) {
+            const eligibleTs = extractOriginalInteractionTimestampMs(
+              windowCandidate,
+              windowReferenceNowMs
+            );
+            if (eligibleTs !== null) {
+              const nextSeq = ++windowEventCounterRef.current;
+              windowRealtimeSeqRef.current[convId] = nextSeq;
+              setEligibleInteractionForConv(convId, eligibleTs, 'max');
+              const existingSnap = windowSnapshotsRef.current[convId];
+              if (existingSnap && existingSnap.isApplicable) {
+                const resolvedTs =
+                  existingSnap.lastInteractionAtMs !== null
+                    ? Math.max(existingSnap.lastInteractionAtMs, eligibleTs)
+                    : eligibleTs;
+                commitWindowSnapshot(convId, {
+                  ...existingSnap,
+                  lastInteractionAtMs: resolvedTs,
+                  expiresAtMs: resolvedTs + 24 * 60 * 60 * 1000,
+                  source: 'realtime',
+                  checkedAtMs: Date.now(),
+                  seq: nextSeq,
+                });
+              }
+            }
+          }
 
           // Atualiza histórico local com deduplicação por id/wamid + ordenação determinística + leitura automática
           setMessages((prev) => {
@@ -2715,6 +3265,53 @@ export function useSupabaseChat(
         channelId,
       });
 
+      // Validação centralizada da janela de 24h da API Oficial do WhatsApp antes de QUALQUER envio,
+      // atualização otimista, mudança de status, consumo de IA ou disparo ao webhook n8n.
+      if (!isMetaApprovedTemplateSend(msgType, customMetadata)) {
+        const snapshot = await refreshWhatsAppWindow(convId, {
+          channelId,
+          accountId: resolvedAccountId,
+          forSend: true,
+        });
+        if (myEpoch !== accountEpochRef.current) {
+          return { ok: false, blocked: true, reason: 'context_changed' };
+        }
+        if (!snapshot || snapshot.channelClassification === 'unknown') {
+          console.warn(
+            '[sendMessage] Envio bloqueado: provedor do canal WhatsApp desconhecido ou incompleto.',
+            { convId, channelId, accountId: resolvedAccountId }
+          );
+          return {
+            ok: false,
+            blocked: true,
+            reason: 'channel_config_unknown',
+            error: WHATSAPP_CHANNEL_UNKNOWN_MESSAGE,
+          };
+        }
+        if (snapshot.isApplicable) {
+          const syncedNowMs = Date.now() + snapshot.serverNowOffsetMs;
+          const windowState = calculateWhatsAppWindowState({
+            isApplicable: true,
+            channelClassification: snapshot.channelClassification,
+            lastInteractionAtMs: snapshot.lastInteractionAtMs,
+            expiresAtMs: snapshot.expiresAtMs,
+            nowMs: syncedNowMs,
+          });
+          if (windowState.isExpired) {
+            console.warn(
+              '[sendMessage] Envio bloqueado: janela de 24h da API Oficial do WhatsApp expirada.',
+              { convId, channelId, accountId: resolvedAccountId }
+            );
+            return {
+              ok: false,
+              blocked: true,
+              reason: 'window_expired',
+              error: WHATSAPP_WINDOW_EXPIRED_MESSAGE,
+            };
+          }
+        }
+      }
+
       // Nome do operador/atendente: puxa do perfil exibido ao clicar no avatar
       const senderName = currentUser?.name || currentUser?.commercialName || 'Atendente Humano';
       const resolvedMediaUrl = mediaUrl || (msgType === 'image' || msgType === 'audio' || msgType === 'document' ? (msgContent.startsWith('http') || msgContent.startsWith('data:') || msgContent.startsWith('blob:') || msgContent.startsWith('/uploads/') ? msgContent : undefined) : undefined);
@@ -2979,8 +3576,16 @@ export function useSupabaseChat(
           console.error('Erro ao gravar mensagem no Supabase:', err);
         }
       }
+      return { ok: true };
     },
-    [currentAccountId, currentUser, isAuthorizedRealAccountId, markConversationMutated]
+    [
+      currentAccountId,
+      currentUser,
+      isAuthorizedRealAccountId,
+      markConversationMutated,
+      refreshWhatsAppWindow,
+      resolveChannelForWindowCheck,
+    ]
   );
 
   // Mudar Status da Conversa: 'ai' | 'human' | 'closed' (Human Takeover)
@@ -4340,5 +4945,9 @@ export function useSupabaseChat(
     updateContact,
     simulateWebhookIncoming,
     reloadSupabaseData: loadSupabaseData,
+    lastCustomerInteractionByConv,
+    windowSnapshotsByConv,
+    windowLoadingByConv,
+    refreshWhatsAppWindow,
   };
 }

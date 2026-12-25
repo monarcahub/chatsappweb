@@ -73,6 +73,14 @@ import {
   filterQuickReplies,
   SlashTriggerMatch,
 } from '../utils/quickReplies';
+import {
+  WHATSAPP_WINDOW_EXPIRED_MESSAGE,
+  WhatsAppWindowSnapshot,
+  calculateWhatsAppWindowState,
+  classifyWhatsAppChannel,
+  getLatestEligibleInteractionMs,
+  getNextWindowTickDelayMs,
+} from '../utils/whatsappWindow';
 
 interface ChatAreaProps {
   conversation: Conversation | null;
@@ -82,7 +90,7 @@ interface ChatAreaProps {
     contentType?: MessageContentType,
     mediaUrl?: string,
     metadata?: Record<string, any>
-  ) => void;
+  ) => void | Promise<{ ok?: boolean; blocked?: boolean; reason?: string; error?: string } | void>;
   onToggleRightPanel: () => void;
   isRightPanelOpen: boolean;
   onBackToConversations: () => void;
@@ -107,6 +115,14 @@ interface ChatAreaProps {
   onRetryQuickReplies?: (accountId: string) => void;
   onOpenQuickRepliesManager?: (accountId?: string, startCreate?: boolean) => void;
   connectedChannels?: ChannelSummary[];
+  /** Último timestamp elegível do cliente (ms UTC) vindo da RPC/Realtime. */
+  lastCustomerInteractionAtMs?: number | null;
+  /** Snapshot autoritativo da janela (classificação sanitizada + expiresAt + offset do relógio do servidor). */
+  windowSnapshot?: WhatsAppWindowSnapshot;
+  /** Indica carregamento inicial da janela de 24h via RPC/Supabase. */
+  isWindowLoading?: boolean;
+  /** Timestamp atual opcional (útil para testes determinísticos/SSR). */
+  currentTimeMs?: number;
 }
 
 export const ChatArea: React.FC<ChatAreaProps> = ({
@@ -137,8 +153,13 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   onRetryQuickReplies,
   onOpenQuickRepliesManager,
   connectedChannels = [],
+  lastCustomerInteractionAtMs,
+  windowSnapshot,
+  isWindowLoading = false,
+  currentTimeMs,
 }) => {
   const [inputText, setInputText] = useState('');
+  const [windowNowMs, setWindowNowMs] = useState<number>(() => currentTimeMs ?? Date.now());
   const [textSelection, setTextSelection] = useState<{ start: number; end: number } | null>(null);
   const [slashMatch, setSlashMatch] = useState<SlashTriggerMatch | null>(null);
   const [isSlashMenuDismissed, setIsSlashMenuDismissed] = useState(false);
@@ -374,40 +395,144 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     lastCursorRef.current = null;
   }, [conversation?.id]);
 
-  const handleInsertEmoji = useCallback((emoji: string) => {
-    const textarea = textareaRef.current;
-    setInputText((prev) => {
-      const start =
-        lastCursorRef.current !== null
-          ? Math.min(lastCursorRef.current.start, prev.length)
-          : prev.length;
-      const end =
-        lastCursorRef.current !== null
-          ? Math.min(lastCursorRef.current.end, prev.length)
-          : start;
-      const next = prev.slice(0, start) + emoji + prev.slice(end);
-      const nextCursor = start + emoji.length;
-      lastCursorRef.current = { start: nextCursor, end: nextCursor };
+  const resolvedHeaderChannelInfo = conversation
+    ? resolveConversationChannelInfo(conversation, connectedChannels)
+    : null;
+  const effectiveChannelClassification = windowSnapshot
+    ? windowSnapshot.channelClassification
+    : resolvedHeaderChannelInfo
+    ? classifyWhatsAppChannel(
+        resolvedHeaderChannelInfo.matchedChannel,
+        resolvedHeaderChannelInfo.channelType
+      )
+    : 'unknown';
+  const isOfficialWhatsAppWindowApplicable =
+    effectiveChannelClassification === 'meta_official';
+  const effectiveNowMs =
+    currentTimeMs ?? (windowNowMs + (windowSnapshot?.serverNowOffsetMs ?? 0));
+  const latestEligibleFromMessages = React.useMemo(
+    () =>
+      isOfficialWhatsAppWindowApplicable && windowSnapshot?.source !== 'rpc'
+        ? getLatestEligibleInteractionMs(messages, effectiveNowMs)
+        : null,
+    [isOfficialWhatsAppWindowApplicable, windowSnapshot?.source, messages, effectiveNowMs]
+  );
+  const effectiveLastInteractionMs = React.useMemo<number | null>(() => {
+    if (!isOfficialWhatsAppWindowApplicable) return null;
+    if (windowSnapshot?.source === 'rpc' || windowSnapshot?.source === 'realtime') {
+      return windowSnapshot.lastInteractionAtMs;
+    }
+    const fromProp =
+      typeof lastCustomerInteractionAtMs === 'number' && Number.isFinite(lastCustomerInteractionAtMs)
+        ? lastCustomerInteractionAtMs
+        : null;
+    if (fromProp !== null && latestEligibleFromMessages !== null) {
+      return Math.max(fromProp, latestEligibleFromMessages);
+    }
+    return fromProp ?? latestEligibleFromMessages;
+  }, [
+    isOfficialWhatsAppWindowApplicable,
+    windowSnapshot,
+    lastCustomerInteractionAtMs,
+    latestEligibleFromMessages,
+  ]);
 
-      setTimeout(() => {
-        if (textareaRef.current && document.activeElement === textareaRef.current) {
-          textareaRef.current.setSelectionRange(nextCursor, nextCursor);
-        } else if (textarea) {
-          textarea.scrollTop = textarea.scrollHeight;
-        }
-      }, 0);
+  const windowState = React.useMemo(
+    () =>
+      calculateWhatsAppWindowState({
+        isApplicable: isOfficialWhatsAppWindowApplicable,
+        channelClassification: effectiveChannelClassification,
+        lastInteractionAtMs: effectiveLastInteractionMs,
+        expiresAtMs:
+          windowSnapshot &&
+          (windowSnapshot.source === 'rpc' || windowSnapshot.source === 'realtime')
+            ? windowSnapshot.expiresAtMs
+            : undefined,
+        nowMs: effectiveNowMs,
+        isLoading:
+          isWindowLoading &&
+          windowSnapshot === undefined &&
+          lastCustomerInteractionAtMs === undefined,
+      }),
+    [
+      isOfficialWhatsAppWindowApplicable,
+      effectiveChannelClassification,
+      effectiveLastInteractionMs,
+      windowSnapshot,
+      effectiveNowMs,
+      isWindowLoading,
+      lastCustomerInteractionAtMs,
+    ]
+  );
+  const isWindowExpired = windowState.isExpired;
 
-      return next;
-    });
-    setTextSelection(null);
-  }, []);
+  // Atualiza automaticamente no próximo minuto completo / transição de 2h / expiração exata
+  useEffect(() => {
+    if (currentTimeMs !== undefined) return;
+    if (!isOfficialWhatsAppWindowApplicable) return;
+    const delayMs = getNextWindowTickDelayMs(windowState);
+    if (delayMs === null) return;
+    const timer = window.setTimeout(() => {
+      setWindowNowMs(Date.now());
+    }, delayMs);
+    return () => window.clearTimeout(timer);
+  }, [currentTimeMs, isOfficialWhatsAppWindowApplicable, windowState]);
 
-  const showToast = (msg: string) => {
+  // Atualiza relógio local imediatamente ao receber nova mensagem elegível ou trocar conversa
+  useEffect(() => {
+    if (currentTimeMs === undefined && isOfficialWhatsAppWindowApplicable) {
+      setWindowNowMs(Date.now());
+    }
+  }, [currentTimeMs, isOfficialWhatsAppWindowApplicable, conversation?.id, effectiveLastInteractionMs]);
+
+  const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
     setTimeout(() => {
       setToastMessage(null);
     }, 3500);
-  };
+  }, []);
+
+  // Fecha menus de envio caso a janela expire enquanto estavam abertos
+  useEffect(() => {
+    if (!isWindowExpired) return;
+    setIsAttachmentMenuOpen(false);
+    setIsEmojiPickerOpen(false);
+    setIsSlashMenuDismissed(true);
+    setSlashMatch(null);
+    setTextSelection(null);
+  }, [isWindowExpired]);
+
+  const handleInsertEmoji = useCallback(
+    (emoji: string) => {
+      if (isWindowExpired) return;
+      const textarea = textareaRef.current;
+      setInputText((prev) => {
+        const start =
+          lastCursorRef.current !== null
+            ? Math.min(lastCursorRef.current.start, prev.length)
+            : prev.length;
+        const end =
+          lastCursorRef.current !== null
+            ? Math.min(lastCursorRef.current.end, prev.length)
+            : start;
+        const next = prev.slice(0, start) + emoji + prev.slice(end);
+        const nextCursor = start + emoji.length;
+        lastCursorRef.current = { start: nextCursor, end: nextCursor };
+
+        setTimeout(() => {
+          if (textareaRef.current && document.activeElement === textareaRef.current) {
+            textareaRef.current.setSelectionRange(nextCursor, nextCursor);
+          } else if (textarea) {
+            textarea.scrollTop = textarea.scrollHeight;
+          }
+        }, 0);
+
+        return next;
+      });
+      setTextSelection(null);
+    },
+    [isWindowExpired]
+  );
 
   useEffect(() => {
     if (!isSearchOpen && !isSelectionMode) {
@@ -446,6 +571,11 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
 
   // Handlers para seleção de arquivos de anexo
   const handleImageFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (isWindowExpired) {
+      e.target.value = '';
+      showToast(WHATSAPP_WINDOW_EXPIRED_MESSAGE);
+      return;
+    }
     const file = e.target.files?.[0];
     if (!file) return;
     e.target.value = '';
@@ -463,6 +593,11 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   };
 
   const handleDocumentFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (isWindowExpired) {
+      e.target.value = '';
+      showToast(WHATSAPP_WINDOW_EXPIRED_MESSAGE);
+      return;
+    }
     const file = e.target.files?.[0];
     if (!file) return;
     e.target.value = '';
@@ -486,6 +621,11 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   };
 
   const handleAudioFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (isWindowExpired) {
+      e.target.value = '';
+      showToast(WHATSAPP_WINDOW_EXPIRED_MESSAGE);
+      return;
+    }
     const file = e.target.files?.[0];
     if (!file) return;
     e.target.value = '';
@@ -509,6 +649,11 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
 
   const handleConfirmSendImage = async () => {
     if (!imagePreviewModal || imagePreviewModal.isUploading) return;
+    if (isWindowExpired) {
+      setImagePreviewModal(null);
+      showToast(WHATSAPP_WINDOW_EXPIRED_MESSAGE);
+      return;
+    }
     const { file, previewUrl, caption } = imagePreviewModal;
     setImagePreviewModal((prev) => (prev ? { ...prev, isUploading: true } : null));
 
@@ -533,7 +678,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
       console.warn('Upload fallback to dataUrl:', err);
     }
 
-    onSendMessage(caption.trim() || 'Foto', 'image', finalMediaUrl, {
+    const sendResult = await onSendMessage(caption.trim() || 'Foto', 'image', finalMediaUrl, {
       fileName: file.name,
       fileSize:
         file.size > 1024 * 1024
@@ -543,11 +688,20 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     });
 
     setImagePreviewModal(null);
+    if (sendResult && typeof sendResult === 'object' && sendResult.blocked) {
+      showToast(sendResult.error || WHATSAPP_WINDOW_EXPIRED_MESSAGE);
+      return;
+    }
     showToast('Imagem enviada com sucesso!');
   };
 
   const handleConfirmSendDocument = async () => {
     if (!documentPreviewModal || documentPreviewModal.isUploading) return;
+    if (isWindowExpired) {
+      setDocumentPreviewModal(null);
+      showToast(WHATSAPP_WINDOW_EXPIRED_MESSAGE);
+      return;
+    }
     const { file, previewUrl, caption, formattedSize } = documentPreviewModal;
     setDocumentPreviewModal((prev) => (prev ? { ...prev, isUploading: true } : null));
 
@@ -572,7 +726,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
       console.warn('Upload fallback to dataUrl:', err);
     }
 
-    onSendMessage(
+    const sendResult = await onSendMessage(
       caption.trim() || file.name || 'Documento',
       'document',
       finalMediaUrl,
@@ -584,11 +738,20 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     );
 
     setDocumentPreviewModal(null);
+    if (sendResult && typeof sendResult === 'object' && sendResult.blocked) {
+      showToast(sendResult.error || WHATSAPP_WINDOW_EXPIRED_MESSAGE);
+      return;
+    }
     showToast('Documento enviado com sucesso!');
   };
 
   const handleConfirmSendAudio = async () => {
     if (!audioPreviewModal || audioPreviewModal.isUploading) return;
+    if (isWindowExpired) {
+      setAudioPreviewModal(null);
+      showToast(WHATSAPP_WINDOW_EXPIRED_MESSAGE);
+      return;
+    }
     const { file, previewUrl, formattedSize } = audioPreviewModal;
     setAudioPreviewModal((prev) => (prev ? { ...prev, isUploading: true } : null));
 
@@ -613,7 +776,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
       console.warn('Upload fallback to dataUrl:', err);
     }
 
-    onSendMessage(file.name || 'Mensagem de áudio', 'audio', finalMediaUrl, {
+    const sendResult = await onSendMessage(file.name || 'Mensagem de áudio', 'audio', finalMediaUrl, {
       fileName: file.name,
       fileSize: formattedSize,
       mimeType: file.type,
@@ -621,6 +784,10 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     });
 
     setAudioPreviewModal(null);
+    if (sendResult && typeof sendResult === 'object' && sendResult.blocked) {
+      showToast(sendResult.error || WHATSAPP_WINDOW_EXPIRED_MESSAGE);
+      return;
+    }
     showToast('Áudio enviado com sucesso!');
   };
 
@@ -629,7 +796,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     return filterQuickReplies(quickReplies, slashMatch.query);
   }, [quickReplies, slashMatch]);
 
-  const isQuickReplyMenuOpen = Boolean(slashMatch && !isSlashMenuDismissed);
+  const isQuickReplyMenuOpen = Boolean(!isWindowExpired && slashMatch && !isSlashMenuDismissed);
 
   const clampedQuickReplyIndex =
     filteredQuickReplies.length > 0
@@ -676,6 +843,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
 
   const handleSelectQuickReply = useCallback(
     (item: QuickReply) => {
+      if (isWindowExpired) return;
       const textarea = textareaRef.current;
       const cursor = textarea?.selectionStart ?? inputText.length;
       const activeMatch = slashMatch || detectSlashTrigger(inputText, cursor);
@@ -699,12 +867,21 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
         }
       }, 0);
     },
-    [inputText, slashMatch]
+    [inputText, isWindowExpired, slashMatch]
   );
 
-  const handleSend = () => {
-    if (!inputText.trim()) return;
-    onSendMessage(inputText.trim(), 'text');
+  const handleSend = async () => {
+    if (isWindowExpired) {
+      showToast(WHATSAPP_WINDOW_EXPIRED_MESSAGE);
+      return;
+    }
+    const trimmed = inputText.trim();
+    if (!trimmed) return;
+    const sendResult = await onSendMessage(trimmed, 'text');
+    if (sendResult && typeof sendResult === 'object' && sendResult.blocked) {
+      showToast(sendResult.error || WHATSAPP_WINDOW_EXPIRED_MESSAGE);
+      return;
+    }
     setInputText('');
     setTextSelection(null);
     setSlashMatch(null);
@@ -714,6 +891,13 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (isWindowExpired) {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        showToast(WHATSAPP_WINDOW_EXPIRED_MESSAGE);
+      }
+      return;
+    }
     if (isQuickReplyMenuOpen) {
       if (e.key === 'ArrowDown') {
         e.preventDefault();
@@ -795,8 +979,15 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     }
   };
 
-  const handleSendAudioSimulated = () => {
-    onSendMessage('Mensagem de voz (0:06)', 'audio');
+  const handleSendAudioSimulated = async () => {
+    if (isWindowExpired) {
+      showToast(WHATSAPP_WINDOW_EXPIRED_MESSAGE);
+      return;
+    }
+    const sendResult = await onSendMessage('Mensagem de voz (0:06)', 'audio');
+    if (sendResult && typeof sendResult === 'object' && sendResult.blocked) {
+      showToast(sendResult.error || WHATSAPP_WINDOW_EXPIRED_MESSAGE);
+    }
   };
 
   // Filter messages for in-chat search
@@ -1221,6 +1412,43 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                       )}
                       <span className="truncate">Via: {channelInfo.displayName}</span>
                     </span>
+                    {windowState.isApplicable && (
+                      <span
+                        id="whatsapp-24h-window-badge"
+                        data-window-status={windowState.status}
+                        className={`inline-flex items-center gap-1 px-1.5 py-[1px] rounded border font-semibold leading-tight shrink-0 tabular-nums ${
+                          windowState.status === 'open'
+                            ? darkMode
+                              ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                              : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                            : windowState.status === 'warning'
+                            ? darkMode
+                              ? 'bg-orange-500/15 text-orange-300 border-orange-500/35'
+                              : 'bg-orange-50 text-orange-700 border-orange-200'
+                            : windowState.status === 'expired'
+                            ? darkMode
+                              ? 'bg-red-500/15 text-red-300 border-red-500/35'
+                              : 'bg-red-50 text-red-700 border-red-200'
+                            : darkMode
+                            ? 'bg-[#2a3942] text-[#8696a0] border-[#374248]'
+                            : 'bg-[#e9edef] text-[#54656f] border-[#d1d7db]'
+                        }`}
+                        title={
+                          windowState.status === 'expired'
+                            ? WHATSAPP_WINDOW_EXPIRED_MESSAGE
+                            : windowState.status === 'loading'
+                            ? 'Verificando janela de atendimento de 24 horas...'
+                            : windowState.expiresAtMs
+                            ? `Janela de 24h da API Oficial do WhatsApp aberta até ${formatMessageDetailsDateAndHour(
+                                new Date(windowState.expiresAtMs).toISOString()
+                              )}`
+                            : 'Janela de 24h da API Oficial do WhatsApp'
+                        }
+                      >
+                        <Clock className="w-2.5 h-2.5 shrink-0" />
+                        <span>{windowState.formattedRemaining}</span>
+                      </span>
+                    )}
                     <span className="text-[#53bdeb] group-hover:underline cursor-pointer shrink-0">
                       {isMobileMode ? (
                         '• CRM'
@@ -2462,10 +2690,26 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
 
       {/* Chat Input Bar */}
       <div
-        className={`relative px-3 sm:px-4 py-2 flex items-end gap-2 border-t z-20 shrink-0 ${
+        className={`relative border-t z-20 shrink-0 ${
           darkMode ? 'bg-[#202c33] border-[#222e35]' : 'bg-[#f0f2f5] border-[#e9edef]'
         }`}
       >
+        {isWindowExpired && (
+          <div
+            id="whatsapp-window-expired-banner"
+            data-meta-template-slot="ready"
+            role="status"
+            className={`px-3 sm:px-4 py-2.5 flex items-start gap-2.5 border-b text-xs leading-relaxed ${
+              darkMode
+                ? 'bg-red-950/50 border-red-500/30 text-red-200'
+                : 'bg-red-50 border-red-200 text-red-800'
+            }`}
+          >
+            <Clock className="w-4 h-4 shrink-0 mt-0.5 text-red-500" />
+            <p className="flex-1 min-w-0">{WHATSAPP_WINDOW_EXPIRED_MESSAGE}</p>
+          </div>
+        )}
+        <div className="relative px-3 sm:px-4 py-2 flex items-end gap-2">
         <QuickRepliesMenu
           isOpen={isQuickReplyMenuOpen}
           darkMode={darkMode}
@@ -2495,9 +2739,11 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
             ref={emojiButtonRef}
             id="btn-open-emoji-picker"
             type="button"
+            disabled={isWindowExpired}
             aria-label="Emojis"
             aria-expanded={isEmojiPickerOpen}
             onClick={() => {
+              if (isWindowExpired) return;
               if (textareaRef.current) {
                 lastCursorRef.current = {
                   start: textareaRef.current.selectionStart ?? inputText.length,
@@ -2508,20 +2754,22 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
               setIsSlashMenuDismissed(true);
               setIsEmojiPickerOpen((prev) => !prev);
             }}
-            className={`p-1.5 rounded-full transition-colors cursor-pointer ${
-              isEmojiPickerOpen
-                ? 'bg-[#00a884]/20 text-[#00a884]'
+            className={`p-1.5 rounded-full transition-colors ${
+              isWindowExpired
+                ? 'opacity-40 cursor-not-allowed text-[#8696a0]'
+                : isEmojiPickerOpen
+                ? 'bg-[#00a884]/20 text-[#00a884] cursor-pointer'
                 : darkMode
-                ? 'hover:bg-[#374248] text-[#aebac1]'
-                : 'hover:bg-[#e9edef] text-[#54656f]'
+                ? 'hover:bg-[#374248] text-[#aebac1] cursor-pointer'
+                : 'hover:bg-[#e9edef] text-[#54656f] cursor-pointer'
             }`}
-            title="Emojis"
+            title={isWindowExpired ? WHATSAPP_WINDOW_EXPIRED_MESSAGE : 'Emojis'}
           >
             <Smile className="w-5 h-5" />
           </button>
 
           <EmojiPickerPopover
-            isOpen={isEmojiPickerOpen}
+            isOpen={isEmojiPickerOpen && !isWindowExpired}
             darkMode={darkMode}
             toggleButtonRef={emojiButtonRef}
             onSelectEmoji={handleInsertEmoji}
@@ -2540,23 +2788,32 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
           />
 
           <button
+            id="btn-open-attachments"
             type="button"
+            disabled={isWindowExpired}
             onClick={() => {
+              if (isWindowExpired) return;
               setIsEmojiPickerOpen(false);
               setIsAttachmentMenuOpen((prev) => !prev);
             }}
-            className={`p-1.5 rounded-full transition-all cursor-pointer ${
-              isAttachmentMenuOpen
-                ? 'bg-[#00a884]/20 text-[#00a884]'
+            className={`p-1.5 rounded-full transition-all ${
+              isWindowExpired
+                ? 'opacity-40 cursor-not-allowed text-[#8696a0]'
+                : isAttachmentMenuOpen
+                ? 'bg-[#00a884]/20 text-[#00a884] cursor-pointer'
                 : darkMode
-                ? 'hover:bg-[#374248] text-[#aebac1]'
-                : 'hover:bg-[#e9edef] text-[#54656f]'
+                ? 'hover:bg-[#374248] text-[#aebac1] cursor-pointer'
+                : 'hover:bg-[#e9edef] text-[#54656f] cursor-pointer'
             }`}
-            title="Anexar (Imagem, Documento, Áudio)"
+            title={
+              isWindowExpired
+                ? WHATSAPP_WINDOW_EXPIRED_MESSAGE
+                : 'Anexar (Imagem, Documento, Áudio)'
+            }
           >
             <Paperclip
               className={`w-5 h-5 transition-transform duration-200 ${
-                isAttachmentMenuOpen ? 'rotate-45 text-[#00a884]' : ''
+                isAttachmentMenuOpen && !isWindowExpired ? 'rotate-45 text-[#00a884]' : ''
               }`}
             />
           </button>
@@ -2567,6 +2824,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
             type="file"
             accept="image/*,video/mp4"
             className="hidden"
+            disabled={isWindowExpired}
             onChange={handleImageFileChange}
           />
           <input
@@ -2574,6 +2832,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
             type="file"
             accept=".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.csv,.zip,.rar,application/pdf"
             className="hidden"
+            disabled={isWindowExpired}
             onChange={handleDocumentFileChange}
           />
           <input
@@ -2581,11 +2840,12 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
             type="file"
             accept="audio/*,.mp3,.wav,.ogg,.opus,.m4a,.aac"
             className="hidden"
+            disabled={isWindowExpired}
             onChange={handleAudioFileChange}
           />
 
           {/* Attachment Popup Menu - ONLY Imagem, Documento and Áudio as requested */}
-          {isAttachmentMenuOpen && (
+          {isAttachmentMenuOpen && !isWindowExpired && (
             <div
               ref={attachmentMenuRef}
               className={`absolute bottom-12 left-0 mb-2 z-50 rounded-2xl shadow-2xl border p-2 flex flex-col gap-1 w-52 animate-in fade-in slide-in-from-bottom-2 duration-150 ${
@@ -2679,7 +2939,10 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
             ref={textareaRef}
             id="chat-input-textarea"
             value={inputText}
+            disabled={isWindowExpired}
+            aria-disabled={isWindowExpired}
             onChange={(e) => {
+              if (isWindowExpired) return;
               const nextVal = e.target.value;
               lastCursorRef.current = {
                 start: e.target.selectionStart ?? nextVal.length,
@@ -2695,6 +2958,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
               );
             }}
             onClick={(e) => {
+              if (isWindowExpired) return;
               const target = e.currentTarget;
               lastCursorRef.current = {
                 start: target.selectionStart ?? target.value.length,
@@ -2715,6 +2979,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
               };
             }}
             onSelect={(e) => {
+              if (isWindowExpired) return;
               const target = e.currentTarget;
               lastCursorRef.current = {
                 start: target.selectionStart ?? target.value.length,
@@ -2723,6 +2988,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
               updateSelectionState();
             }}
             onKeyUp={(e) => {
+              if (isWindowExpired) return;
               const target = e.currentTarget;
               lastCursorRef.current = {
                 start: target.selectionStart ?? target.value.length,
@@ -2748,13 +3014,19 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
             onMouseUp={updateSelectionState}
             onKeyDown={handleKeyDown}
             placeholder={
-              convStatus === 'ai'
+              isWindowExpired
+                ? 'Envio bloqueado — janela de 24h encerrada'
+                : convStatus === 'ai'
                 ? 'Digite uma mensagem (Você assumirá o atendimento automaticamente)...'
                 : 'Digite uma mensagem ou "/" para respostas rápidas...'
             }
             rows={1}
             className={`w-full py-2.5 px-3.5 rounded-lg text-sm outline-none resize-none leading-relaxed transition-[height] duration-75 overflow-y-auto max-h-[220px] [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden ${
-              darkMode
+              isWindowExpired
+                ? darkMode
+                  ? 'bg-[#182229] text-[#8696a0] placeholder-[#667781] cursor-not-allowed opacity-70'
+                  : 'bg-[#e9edef] text-[#667781] placeholder-[#8696a0] cursor-not-allowed opacity-75'
+                : darkMode
                 ? 'bg-[#2a3942] text-[#d1d7db] placeholder-[#8696a0]'
                 : 'bg-white text-[#111b21] placeholder-[#54656f]'
             }`}
@@ -2762,12 +3034,24 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
         </div>
 
         <div className="flex items-center text-[#8696a0] pb-0.5">
-          {inputText.trim() ? (
+          {inputText.trim() && !isWindowExpired ? (
             <button
               id="btn-send-message"
               onClick={handleSend}
+              disabled={isWindowExpired}
               className="p-2 rounded-full bg-[#00a884] text-white hover:bg-[#02906f] transition-colors shadow-sm cursor-pointer"
               title="Enviar mensagem"
+            >
+              <Send className="w-5 h-5" />
+            </button>
+          ) : isWindowExpired ? (
+            <button
+              id="btn-send-message"
+              type="button"
+              disabled
+              aria-disabled="true"
+              className="p-2 rounded-full bg-[#374248]/60 text-[#8696a0] cursor-not-allowed opacity-60"
+              title={WHATSAPP_WINDOW_EXPIRED_MESSAGE}
             >
               <Send className="w-5 h-5" />
             </button>
@@ -2775,6 +3059,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
             <button
               id="btn-send-voice-note"
               onClick={handleSendAudioSimulated}
+              disabled={isWindowExpired}
               className={`p-2 rounded-full transition-colors cursor-pointer ${
                 darkMode ? 'hover:bg-[#374248] text-[#aebac1]' : 'hover:bg-[#e9edef] text-[#54656f]'
               }`}
@@ -2783,6 +3068,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
               <Mic className="w-5 h-5" />
             </button>
           )}
+        </div>
         </div>
       </div>
 
