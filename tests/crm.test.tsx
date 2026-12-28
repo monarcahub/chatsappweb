@@ -21,9 +21,11 @@ import {
   isCustomerOriginMessageRow,
   isDealValueDifferent,
   isValidAuthorizedAccountId,
+  parseCRMDealDisplayTitle,
   parseDealValueInput,
   selectDefaultConversationDeal,
   sortContactDealsForPanel,
+  sortDealsInStage,
 } from '../src/utils/crmHelpers';
 import { LeftNavRail } from '../src/components/LeftNavRail';
 import { TopMoreMenuDropdown } from '../src/components/TopMoreMenuDropdown';
@@ -1001,3 +1003,189 @@ test('CRMDealDetailDrawer exibe preview da conversa acima de Anotações comerci
   assert.match(expiredHtml, /id="crm-quick-message-input"[^>]*disabled=""/);
   assert.match(expiredHtml, /id="crm-quick-message-send"[^>]*disabled=""/);
 });
+
+test('CRM: parseCRMDealDisplayTitle remove nome duplicado e identifica Meta Ads', () => {
+  assert.deepEqual(
+    parseCRMDealDisplayTitle('Luciano Borges 🙏🙏🙏 — Meta Ads', 'Luciano Borges 🙏🙏🙏'),
+    { isMetaAd: true, customTitle: null }
+  );
+  assert.deepEqual(
+    parseCRMDealDisplayTitle('Luan - Meta Ads', 'luan'),
+    { isMetaAd: true, customTitle: null }
+  );
+  assert.deepEqual(
+    parseCRMDealDisplayTitle('Proposta LED 10 un — Meta Ads', 'Luciano Borges'),
+    { isMetaAd: true, customTitle: 'Proposta LED 10 un' }
+  );
+  assert.deepEqual(
+    parseCRMDealDisplayTitle('Maria Oliveira', 'Maria Oliveira'),
+    { isMetaAd: false, customTitle: null }
+  );
+  assert.deepEqual(
+    parseCRMDealDisplayTitle('Plano Anual Enterprise', 'Maria Oliveira'),
+    { isMetaAd: false, customTitle: 'Plano Anual Enterprise' }
+  );
+});
+
+test('CRM: sortDealsInStage ordena por entrada mais recente primeiro (ignorando position aleatório)', () => {
+  const olderPos0 = makeDeal({
+    id: 'deal-older',
+    position: 0,
+    createdAt: '2026-12-18T09:00:00.000Z',
+  });
+  const newestPos99 = makeDeal({
+    id: 'deal-newest',
+    position: 99,
+    createdAt: '2026-12-21T14:36:00.000Z',
+  });
+  const middlePos5 = makeDeal({
+    id: 'deal-middle',
+    position: 5,
+    createdAt: '2026-12-19T12:00:00.000Z',
+  });
+
+  const sorted = sortDealsInStage([olderPos0, newestPos99, middlePos5]);
+  assert.deepEqual(
+    sorted.map((d) => d.id),
+    ['deal-newest', 'deal-middle', 'deal-older']
+  );
+});
+
+test('CRMView: card Meta Ads compacto não repete nome, exibe ícone, ordena mais recente primeiro e pagina coluna grande', () => {
+  const olderMetaDeal = makeDeal({
+    id: 'meta-older',
+    title: 'Luciano Borges 🙏🙏🙏 — Meta Ads',
+    position: 0,
+    createdAt: '2026-12-18T10:00:00.000Z',
+    contact: {
+      id: CONTACT_1,
+      accountId: ACCOUNT_A,
+      name: 'Luciano Borges 🙏🙏🙏',
+    },
+  });
+  const newerMetaDeal = makeDeal({
+    id: 'meta-newer',
+    title: 'Luan — Meta Ads',
+    position: 10,
+    createdAt: '2026-12-21T10:00:00.000Z',
+    contact: {
+      id: CONTACT_2,
+      accountId: ACCOUNT_A,
+      name: 'Luan',
+    },
+  });
+
+  const compactHtml = renderToStaticMarkup(
+    <CRMView
+      darkMode={true}
+      isMobile={false}
+      currentAccount={SAMPLE_ACCOUNTS[0]}
+      availableAccounts={SAMPLE_ACCOUNTS}
+      pipelines={[SAMPLE_PIPELINE]}
+      selectedPipeline={SAMPLE_PIPELINE}
+      stages={SAMPLE_STAGES}
+      deals={[olderMetaDeal, newerMetaDeal]}
+      agents={[]}
+      channels={[]}
+      isLoading={false}
+      error={null}
+      actionError={null}
+      pendingDealIds={new Set()}
+      isAdminForCurrentPipeline={false}
+      onClearActionError={() => {}}
+      onBackToChats={() => {}}
+      onSelectPipeline={() => {}}
+      onRefresh={() => {}}
+      onOpenConversation={() => {}}
+      searchContactsForAccount={async () => []}
+      loadAccountCreationContext={async () => ({
+        pipelines: [],
+        stages: [],
+        channels: [],
+        agents: [],
+      })}
+      loadConversationsForContact={async () => []}
+      createDeal={async () => ({ success: false })}
+      moveDealStage={async () => ({ success: true })}
+      updateDeal={async () => ({ success: true })}
+      loadDealDetailsData={async () => ({ activities: [], history: [] })}
+      addDealNote={async () => ({ success: false })}
+      renamePipeline={async () => ({ success: true })}
+      updateStageSettings={async () => ({ success: true })}
+      reorderStages={async () => ({ success: true })}
+      createStage={async () => ({ success: true })}
+      openDealByIdInWorkspace={async () => null}
+    />
+  );
+
+  // Ícone Meta Ads presente e texto "— Meta Ads" removido do card
+  assert.match(compactHtml, /data-meta-ad="true"/);
+  assert.doesNotMatch(compactHtml, /— Meta Ads/);
+  // Nome do contato não aparece duplicado em tag <h4>
+  assert.doesNotMatch(compactHtml, /<h4[^>]*>.*Luciano Borges/);
+  // Lead mais recente (Luan) aparece antes do mais antigo (Luciano)
+  const luanIdx = compactHtml.indexOf('Luan');
+  const lucianoIdx = compactHtml.indexOf('Luciano Borges');
+  assert.ok(luanIdx > 0 && lucianoIdx > luanIdx, 'Luan deve vir antes de Luciano Borges');
+
+  // Coluna com 55 leads exibe contagem total 55 e botão "Mostrar mais (5 restantes)"
+  const manyDeals = Array.from({ length: 55 }, (_, i) =>
+    makeDeal({
+      id: `bulk-${i}`,
+      title: `Lead ${i}`,
+      createdAt: new Date(Date.UTC(2026, 11, 1, 12, i)).toISOString(),
+      contact: {
+        id: `c-${i}`,
+        accountId: ACCOUNT_A,
+        name: `Lead ${i}`,
+      },
+    })
+  );
+
+  const bulkHtml = renderToStaticMarkup(
+    <CRMView
+      darkMode={true}
+      isMobile={false}
+      currentAccount={SAMPLE_ACCOUNTS[0]}
+      availableAccounts={SAMPLE_ACCOUNTS}
+      pipelines={[SAMPLE_PIPELINE]}
+      selectedPipeline={SAMPLE_PIPELINE}
+      stages={SAMPLE_STAGES}
+      deals={manyDeals}
+      agents={[]}
+      channels={[]}
+      isLoading={false}
+      error={null}
+      actionError={null}
+      pendingDealIds={new Set()}
+      isAdminForCurrentPipeline={false}
+      onClearActionError={() => {}}
+      onBackToChats={() => {}}
+      onSelectPipeline={() => {}}
+      onRefresh={() => {}}
+      onOpenConversation={() => {}}
+      searchContactsForAccount={async () => []}
+      loadAccountCreationContext={async () => ({
+        pipelines: [],
+        stages: [],
+        channels: [],
+        agents: [],
+      })}
+      loadConversationsForContact={async () => []}
+      createDeal={async () => ({ success: false })}
+      moveDealStage={async () => ({ success: true })}
+      updateDeal={async () => ({ success: true })}
+      loadDealDetailsData={async () => ({ activities: [], history: [] })}
+      addDealNote={async () => ({ success: false })}
+      renamePipeline={async () => ({ success: true })}
+      updateStageSettings={async () => ({ success: true })}
+      reorderStages={async () => ({ success: true })}
+      createStage={async () => ({ success: true })}
+      openDealByIdInWorkspace={async () => null}
+    />
+  );
+
+  assert.match(bulkHtml, /Mostrar mais \(5 restantes\)/);
+  assert.match(bulkHtml, />55</);
+});
+

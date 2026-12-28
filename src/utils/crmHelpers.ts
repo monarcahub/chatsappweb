@@ -192,11 +192,77 @@ export function sortStagesByPosition(stages: CRMStageItem[]): CRMStageItem[] {
   });
 }
 
+function getSafeTimestampMs(value?: string | null): number {
+  if (!value) return 0;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
 export function sortDealsInStage(deals: CRMDeal[]): CRMDeal[] {
   return [...deals].sort((a, b) => {
-    if (a.position !== b.position) return a.position - b.position;
-    return (b.updatedAt || b.createdAt || '').localeCompare(a.updatedAt || a.createdAt || '');
+    const createdDiff = getSafeTimestampMs(b.createdAt) - getSafeTimestampMs(a.createdAt);
+    if (createdDiff !== 0) return createdDiff;
+
+    const previewDiff =
+      getSafeTimestampMs(b.lastCustomerMessage?.createdAt) -
+      getSafeTimestampMs(a.lastCustomerMessage?.createdAt);
+    if (previewDiff !== 0) return previewDiff;
+
+    const updatedDiff = getSafeTimestampMs(b.updatedAt) - getSafeTimestampMs(a.updatedAt);
+    if (updatedDiff !== 0) return updatedDiff;
+
+    return (b.id || '').localeCompare(a.id || '');
   });
+}
+
+function normalizeComparableLabel(value?: string | null): string {
+  return String(value || '')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+}
+
+export interface ParsedCRMDealDisplayTitle {
+  isMetaAd: boolean;
+  customTitle: string | null;
+}
+
+export function parseCRMDealDisplayTitle(
+  title?: string | null,
+  contactName?: string | null
+): ParsedCRMDealDisplayTitle {
+  const rawTitle = String(title || '').trim();
+  if (!rawTitle) {
+    return { isMetaAd: false, customTitle: null };
+  }
+
+  const metaSuffixRegex = /\s*[—–-]\s*Meta\s*Ads\b/i;
+  const metaAnyRegex = /\bMeta\s*Ads\b/i;
+  const isMetaAd = metaSuffixRegex.test(rawTitle) || metaAnyRegex.test(rawTitle);
+
+  const cleanedTitle = rawTitle
+    .replace(metaSuffixRegex, '')
+    .replace(/\(\s*Meta\s*Ads\s*\)/gi, '')
+    .replace(/\[\s*Meta\s*Ads\s*\]/gi, '')
+    .trim()
+    .replace(/\s*[—–-]\s*$/, '')
+    .trim();
+
+  if (!cleanedTitle) {
+    return { isMetaAd, customTitle: null };
+  }
+
+  const normalizedClean = normalizeComparableLabel(cleanedTitle);
+  const normalizedContact = normalizeComparableLabel(contactName);
+  if (normalizedContact && normalizedClean === normalizedContact) {
+    return { isMetaAd, customTitle: null };
+  }
+
+  if (isMetaAd && normalizedClean === 'meta ads') {
+    return { isMetaAd: true, customTitle: null };
+  }
+
+  return { isMetaAd, customTitle: cleanedTitle };
 }
 
 export function filterCRMDeals(

@@ -229,7 +229,12 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
 
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedFilter, setSelectedFilter] = useState<'all' | 'unread' | 'human' | 'favorites' | 'groups'>('all');
-  const [activeRailTab, setActiveRailTab] = useState<NavRailTab>('chats');
+  const [activeRailTab, setActiveRailTab] = useState<NavRailTab>(() => {
+    if (typeof window !== 'undefined' && /^\/crm(\/|$)/i.test(window.location.pathname)) {
+      return 'crm';
+    }
+    return 'chats';
+  });
   const [selectedChannel, setSelectedChannel] = useState<string>('all');
   const [isRightPanelOpen, setIsRightPanelOpen] = useState(false);
   const [isMobileMode, setIsMobileMode] = useState(false);
@@ -771,11 +776,26 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
         return;
       }
 
-      // 4. Se estiver em outra aba (Status ou Canais) no mobile, volta para a lista de Conversas
+      // 4. Se estiver em outra aba (Status, Canais, CRM, etc.) no mobile, volta para a lista de Conversas
       if (activeRailTabRef.current !== 'chats' && isMobile) {
         setActiveRailTab('chats');
         setTimeout(() => { isNavigatingBackRef.current = false; }, 50);
         return;
+      }
+
+      // 4b. No desktop, sincroniza a aba ativa com a URL (/crm <-> /) ao usar voltar/avançar do navegador
+      if (!isMobile) {
+        const onCRMUrl = /^\/crm(\/|$)/i.test(window.location.pathname);
+        if (onCRMUrl && activeRailTabRef.current !== 'crm') {
+          setActiveRailTab('crm');
+          setTimeout(() => { isNavigatingBackRef.current = false; }, 50);
+          return;
+        }
+        if (!onCRMUrl && activeRailTabRef.current === 'crm') {
+          setActiveRailTab('chats');
+          setTimeout(() => { isNavigatingBackRef.current = false; }, 50);
+          return;
+        }
       }
 
       // 5. Se já está na tela inicial de conversas no mobile e pressionou voltar do celular:
@@ -835,11 +855,42 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
     prevRightPanelRef.current = isRightPanelOpen;
   }, [isRightPanelOpen, isMobile]);
 
+  // Mantém a URL sincronizada com o módulo CRM (/crm) para sobreviver a F5 / refresh
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const currentPath = window.location.pathname;
+    const onCRMPath = /^\/crm(\/|$)/i.test(currentPath);
+    const shouldBeCRM = activeRailTab === 'crm';
+    if (shouldBeCRM && !onCRMPath) {
+      const nextUrl = `/crm${window.location.search}${window.location.hash}`;
+      const nextState =
+        window.history.state && typeof window.history.state === 'object'
+          ? { ...window.history.state, chatsApp: 'tab', tab: 'crm' }
+          : { chatsApp: 'tab', tab: 'crm' };
+      if (isNavigatingBackRef.current) {
+        window.history.replaceState(nextState, '', nextUrl);
+      } else {
+        window.history.pushState(nextState, '', nextUrl);
+      }
+    } else if (!shouldBeCRM && onCRMPath) {
+      const nextUrl = `/${window.location.search}${window.location.hash}`;
+      const nextState =
+        window.history.state && typeof window.history.state === 'object'
+          ? { ...window.history.state, chatsApp: 'root', tab: activeRailTab }
+          : { chatsApp: 'root', tab: activeRailTab };
+      if (isNavigatingBackRef.current) {
+        window.history.replaceState(nextState, '', nextUrl);
+      } else {
+        window.history.pushState(nextState, '', nextUrl);
+      }
+    }
+  }, [activeRailTab]);
+
   // Sincroniza abertura de abas laterais (Status, Canais, etc.) no mobile
   const prevRailTabRef = useRef<string>(activeRailTab);
   useEffect(() => {
     if (isMobile) {
-      if (activeRailTab !== 'chats' && prevRailTabRef.current === 'chats') {
+      if (activeRailTab !== 'chats' && activeRailTab !== 'crm' && prevRailTabRef.current === 'chats') {
         if (!isNavigatingBackRef.current && window.history.state?.chatsApp !== 'tab') {
           window.history.pushState({ chatsApp: 'tab', tab: activeRailTab }, '');
         }

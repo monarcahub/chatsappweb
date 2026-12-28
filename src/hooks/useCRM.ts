@@ -527,7 +527,8 @@ export function useCRM({
             )
             .eq('account_id', activePipeline.accountId)
             .eq('pipeline_id', activePipeline.id)
-            .order('position', { ascending: true })
+            .order('created_at', { ascending: false })
+            .order('id', { ascending: false })
             .range(from, from + DEALS_PAGE_SIZE - 1);
 
           if (myEpoch !== epochRef.current) return;
@@ -680,7 +681,7 @@ export function useCRM({
                   setDeals((prev) =>
                     prev.some((d) => d.id === res[0].id)
                       ? prev.map((d) => (d.id === res[0].id ? res[0] : d))
-                      : [...prev, res[0]]
+                      : [res[0], ...prev]
                   );
                 });
               }
@@ -699,9 +700,15 @@ export function useCRM({
                   setDeals((prev) =>
                     prev.some((d) => d.id === res[0].id)
                       ? prev.map((d) => (d.id === res[0].id ? res[0] : d))
-                      : [...prev, res[0]]
+                      : [res[0], ...prev]
                   );
                 });
+                bumpSyncVersion();
+                return;
+              }
+              if (!mapped.pipelineId) {
+                scheduleReload();
+                return;
               }
               bumpSyncVersion();
               return;

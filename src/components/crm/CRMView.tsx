@@ -26,6 +26,7 @@ import {
   Columns3,
   List,
   Loader2,
+  Megaphone,
   MessageSquare,
   MoreVertical,
   Plus,
@@ -71,6 +72,7 @@ import {
   getDealStatusLabel,
   getStageTypeLabel,
   isCustomerOriginMessageRow,
+  parseCRMDealDisplayTitle,
   sortDealsInStage,
 } from '../../utils/crmHelpers';
 import {
@@ -218,6 +220,7 @@ const DealCardContent: React.FC<DealCardContentProps> = ({
 
   const effectivePreview = lastCustomerMessage ?? deal.lastCustomerMessage ?? null;
   const contactName = deal.contact?.name || 'Contato';
+  const { isMetaAd, customTitle } = parseCRMDealDisplayTitle(deal.title, contactName);
   const formattedDate = deal.expectedCloseDate
     ? formatExpectedCloseDate(deal.expectedCloseDate)
     : '';
@@ -232,7 +235,7 @@ const DealCardContent: React.FC<DealCardContentProps> = ({
       onClick={() => {
         if (!isOverlay) onOpenDetails(deal);
       }}
-      className={`group relative rounded-xl border p-3 transition-colors select-none ${
+      className={`group relative rounded-xl border p-2.5 transition-colors select-none ${
         isOverlay ? 'shadow-2xl rotate-[1deg]' : 'cursor-pointer'
       } ${isPending ? 'opacity-65 pointer-events-none' : ''} ${
         darkMode
@@ -240,9 +243,9 @@ const DealCardContent: React.FC<DealCardContentProps> = ({
           : 'bg-white border-[#e9edef] hover:border-[#cbd5db] text-[#111b21] shadow-xs'
       }`}
     >
-      {/* Top row: Contact + Menu */}
-      <div className="flex items-start justify-between gap-2">
-        <div className="flex items-center gap-2 min-w-0">
+      {/* Top row: Avatar + Name + Meta Ads icon + Menu */}
+      <div className="flex items-center justify-between gap-1.5">
+        <div className="flex items-center gap-1.5 min-w-0 flex-1">
           <UserAvatar
             name={contactName}
             avatarUrl={deal.contact?.avatarUrl}
@@ -250,13 +253,27 @@ const DealCardContent: React.FC<DealCardContentProps> = ({
             showBorder={false}
           />
           <span
-            className={`text-xs font-medium truncate ${
-              darkMode ? 'text-[#aebac1]' : 'text-[#54656f]'
+            className={`text-[12.5px] font-semibold truncate ${
+              darkMode ? 'text-[#e9edef]' : 'text-[#111b21]'
             }`}
             title={contactName}
           >
             {contactName}
           </span>
+          {isMetaAd && (
+            <span
+              data-meta-ad="true"
+              title="Lead de anúncio da Meta (Meta Ads)"
+              aria-label="Lead de anúncio da Meta (Meta Ads)"
+              className={`inline-flex items-center justify-center shrink-0 rounded-full p-0.5 ${
+                darkMode
+                  ? 'bg-[#1877f2]/20 text-[#60a5fa]'
+                  : 'bg-[#1877f2]/12 text-[#1877f2]'
+              }`}
+            >
+              <Megaphone className="w-3 h-3" />
+            </span>
+          )}
         </div>
 
         {!isOverlay && (
@@ -385,42 +402,62 @@ const DealCardContent: React.FC<DealCardContentProps> = ({
         )}
       </div>
 
-      {/* Deal Title */}
-      <h4 className="font-semibold text-[13px] leading-snug mt-2 line-clamp-2" title={deal.title}>
-        {deal.title}
-      </h4>
+      {/* Custom Deal Title (only shown when distinct from contact name) */}
+      {customTitle && (
+        <h4
+          className={`font-medium text-[11.5px] leading-snug mt-1 truncate ${
+            darkMode ? 'text-[#d1d7db]' : 'text-[#3b4a54]'
+          }`}
+          title={customTitle}
+        >
+          {customTitle}
+        </h4>
+      )}
 
-      {/* Value + Status */}
-      <div className="mt-2 flex items-center justify-between gap-2">
-        <span className="text-sm font-bold text-[#00a884] tabular-nums">
-          {formatBRL(deal.dealValue)}
-        </span>
-        {deal.status !== 'open' && (
+      {/* Value + Status + Expected Close Date */}
+      <div className="mt-1.5 flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="text-xs font-bold text-[#00a884] tabular-nums">
+            {formatBRL(deal.dealValue)}
+          </span>
+          {deal.status !== 'open' && (
+            <span
+              className={`text-[10px] font-semibold ${
+                deal.status === 'won' ? 'text-emerald-400' : 'text-rose-400'
+              }`}
+            >
+              {getDealStatusLabel(deal.status)}
+            </span>
+          )}
+        </div>
+        {formattedDate && (
           <span
-            className={`text-[10px] font-semibold ${
-              deal.status === 'won' ? 'text-emerald-400' : 'text-rose-400'
+            className={`inline-flex items-center gap-1 text-[10px] tabular-nums shrink-0 ${
+              darkMode ? 'text-[#8696a0]' : 'text-[#54656f]'
             }`}
+            title={`Previsão: ${formattedDate}`}
           >
-            {getDealStatusLabel(deal.status)}
+            <Calendar className="w-2.5 h-2.5 shrink-0" />
+            <span>{formattedDate}</span>
           </span>
         )}
       </div>
 
-      {/* Last customer message preview */}
+      {/* Last customer message preview (compact) */}
       {effectivePreview && effectivePreview.text && (
         <div
-          className={`mt-2 px-2 py-1.5 rounded-lg border-l-2 border-[#00a884]/70 ${
+          className={`mt-1.5 px-2 py-1 rounded-md border-l-2 border-[#00a884]/70 ${
             darkMode ? 'bg-[#182229] text-[#d1d7db]' : 'bg-[#f0f2f5] text-[#3b4a54]'
           }`}
           title={effectivePreview.text}
         >
-          <div className="flex items-start justify-between gap-2">
-            <p className="text-[11px] leading-snug line-clamp-2 min-w-0 flex-1">
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-[11px] leading-snug line-clamp-1 min-w-0 flex-1">
               {effectivePreview.text}
             </p>
             {effectivePreview.createdAt && (
               <span
-                className={`text-[9px] tabular-nums shrink-0 mt-0.5 ${
+                className={`text-[9.5px] tabular-nums shrink-0 ${
                   darkMode ? 'text-[#8696a0]' : 'text-[#667781]'
                 }`}
               >
@@ -431,49 +468,35 @@ const DealCardContent: React.FC<DealCardContentProps> = ({
         </div>
       )}
 
-      {/* Unboxed inline metadata */}
-      {(metadataParts.length > 0 || formattedDate) && (
-        <div
-          className={`mt-2 text-[11px] space-y-1 ${
-            darkMode ? 'text-[#8696a0]' : 'text-[#54656f]'
-          }`}
-        >
-          {metadataParts.length > 0 && (
-            <p className="truncate" title={metadataParts.join(' · ')}>
-              {metadataParts.join(' · ')}
-            </p>
-          )}
-          {formattedDate && (
-            <p className="inline-flex items-center gap-1 tabular-nums">
-              <Calendar className="w-3 h-3 shrink-0" />
-              <span>{formattedDate}</span>
-            </p>
-          )}
-        </div>
-      )}
-
-      {/* Quick Open Conversation */}
-      {!isOverlay && deal.conversationId && (
-        <div
-          className={`mt-2.5 pt-2 border-t flex items-center justify-end ${
-            darkMode ? 'border-[#2a3942]' : 'border-[#e9edef]'
-          }`}
-        >
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              onOpenConversation(deal.conversationId!);
-            }}
-            className={`inline-flex items-center gap-1 text-[11px] font-medium transition-colors cursor-pointer ${
-              darkMode
-                ? 'text-[#00a884] hover:text-[#34d399]'
-                : 'text-[#008f6f] hover:text-[#006b53]'
+      {/* Compact inline footer: channel/agent + Abrir conversa */}
+      {(metadataParts.length > 0 || (!isOverlay && deal.conversationId)) && (
+        <div className="mt-1.5 flex items-center justify-between gap-2">
+          <p
+            className={`text-[10.5px] truncate min-w-0 flex-1 ${
+              darkMode ? 'text-[#8696a0]' : 'text-[#54656f]'
             }`}
+            title={metadataParts.join(' · ')}
           >
-            <MessageSquare className="w-3 h-3" />
-            <span>Abrir conversa</span>
-          </button>
+            {metadataParts.join(' · ')}
+          </p>
+
+          {!isOverlay && deal.conversationId && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenConversation(deal.conversationId!);
+              }}
+              className={`inline-flex items-center gap-1 text-[10.5px] font-medium shrink-0 transition-colors cursor-pointer ${
+                darkMode
+                  ? 'text-[#00a884] hover:text-[#34d399]'
+                  : 'text-[#008f6f] hover:text-[#006b53]'
+              }`}
+            >
+              <MessageSquare className="w-3 h-3" />
+              <span>Abrir conversa</span>
+            </button>
+          )}
         </div>
       )}
     </div>
@@ -526,6 +549,9 @@ interface KanbanStageColumnProps {
   onRequestStageMove: (deal: CRMDeal, targetStage: CRMStageItem) => void;
 }
 
+const INITIAL_COLUMN_VISIBLE_LIMIT = 50;
+const COLUMN_VISIBLE_STEP = 50;
+
 const KanbanStageColumn: React.FC<KanbanStageColumnProps> = ({
   stage,
   deals,
@@ -538,6 +564,7 @@ const KanbanStageColumn: React.FC<KanbanStageColumnProps> = ({
   onOpenConversation,
   onRequestStageMove,
 }) => {
+  const [visibleLimit, setVisibleLimit] = useState(INITIAL_COLUMN_VISIBLE_LIMIT);
   const { setNodeRef, isOver } = useDroppable({
     id: `stage:${stage.id}`,
     data: {
@@ -551,10 +578,16 @@ const KanbanStageColumn: React.FC<KanbanStageColumnProps> = ({
     [deals]
   );
 
+  const visibleDeals = useMemo(
+    () => (deals.length > visibleLimit ? deals.slice(0, visibleLimit) : deals),
+    [deals, visibleLimit]
+  );
+  const remainingCount = Math.max(0, deals.length - visibleDeals.length);
+
   return (
     <div
       ref={setNodeRef}
-      className={`w-[300px] sm:w-[316px] shrink-0 flex flex-col max-h-full rounded-2xl border transition-colors ${
+      className={`w-[296px] sm:w-[310px] shrink-0 flex flex-col max-h-full rounded-2xl border transition-colors ${
         isOver
           ? 'border-[#00a884] ring-1 ring-[#00a884]/40'
           : darkMode
@@ -564,7 +597,7 @@ const KanbanStageColumn: React.FC<KanbanStageColumnProps> = ({
     >
       {/* Column Header */}
       <div
-        className={`px-3.5 py-3 border-b flex items-center justify-between gap-2 shrink-0 ${
+        className={`px-3.5 py-2.5 border-b flex items-center justify-between gap-2 shrink-0 ${
           darkMode ? 'border-[#222e35]' : 'border-[#e9edef]'
         }`}
       >
@@ -609,12 +642,12 @@ const KanbanStageColumn: React.FC<KanbanStageColumnProps> = ({
       </div>
 
       {/* Column Cards */}
-      <div className="flex-1 overflow-y-auto p-2.5 space-y-2.5 min-h-[140px]">
+      <div className="flex-1 overflow-y-auto p-2 space-y-2 min-h-[140px]">
         <SortableContext
-          items={deals.map((d) => d.id)}
+          items={visibleDeals.map((d) => d.id)}
           strategy={verticalListSortingStrategy}
         >
-          {deals.length === 0 ? (
+          {visibleDeals.length === 0 ? (
             <div
               className={`py-8 px-3 text-center rounded-xl border border-dashed text-[11px] ${
                 darkMode
@@ -625,7 +658,7 @@ const KanbanStageColumn: React.FC<KanbanStageColumnProps> = ({
               Arraste oportunidades para cá
             </div>
           ) : (
-            deals.map((deal) => (
+            visibleDeals.map((deal) => (
               <SortableDealCard
                 key={deal.id}
                 deal={deal}
@@ -644,6 +677,20 @@ const KanbanStageColumn: React.FC<KanbanStageColumnProps> = ({
             ))
           )}
         </SortableContext>
+
+        {remainingCount > 0 && (
+          <button
+            type="button"
+            onClick={() => setVisibleLimit((prev) => prev + COLUMN_VISIBLE_STEP)}
+            className={`w-full py-2 px-3 rounded-xl border text-[11px] font-medium transition-colors cursor-pointer ${
+              darkMode
+                ? 'border-[#2a3942] bg-[#202c33]/70 text-[#aebac1] hover:bg-[#2a3942] hover:text-[#e9edef]'
+                : 'border-[#d1d7db] bg-white text-[#54656f] hover:bg-[#f0f2f5] hover:text-[#111b21]'
+            }`}
+          >
+            Mostrar mais ({remainingCount} restantes)
+          </button>
+        )}
       </div>
     </div>
   );
@@ -742,7 +789,10 @@ export const CRMView: React.FC<CRMViewProps> = ({
     })
   );
 
-  const filteredDeals = useMemo(() => filterCRMDeals(deals, filters), [deals, filters]);
+  const filteredDeals = useMemo(
+    () => sortDealsInStage(filterCRMDeals(deals, filters)),
+    [deals, filters]
+  );
   const kpiMetrics = useMemo(() => computeCRMKpiMetrics(filteredDeals), [filteredDeals]);
 
   const selectedDeal = useMemo(
@@ -1407,6 +1457,11 @@ export const CRMView: React.FC<CRMViewProps> = ({
                 ) : (
                   filteredDeals.map((deal) => {
                     const st = stages.find((s) => s.id === deal.stageId);
+                    const contactName = deal.contact?.name || 'Contato';
+                    const { isMetaAd, customTitle } = parseCRMDealDisplayTitle(
+                      deal.title,
+                      contactName
+                    );
                     return (
                       <tr
                         key={deal.id}
@@ -1415,18 +1470,38 @@ export const CRMView: React.FC<CRMViewProps> = ({
                           darkMode ? 'hover:bg-[#182229]' : 'hover:bg-[#f8fafb]'
                         }`}
                       >
-                        <td className="py-3 px-4 font-semibold">{deal.title}</td>
-                        <td className="py-3 px-4">
+                        <td className="py-2.5 px-4 font-semibold">
+                          <div className="inline-flex items-center gap-1.5 min-w-0">
+                            <span className="truncate max-w-[220px]">
+                              {customTitle || contactName}
+                            </span>
+                            {isMetaAd && (
+                              <span
+                                data-meta-ad="true"
+                                title="Lead de anúncio da Meta (Meta Ads)"
+                                aria-label="Lead de anúncio da Meta (Meta Ads)"
+                                className={`inline-flex items-center justify-center shrink-0 rounded-full p-0.5 ${
+                                  darkMode
+                                    ? 'bg-[#1877f2]/20 text-[#60a5fa]'
+                                    : 'bg-[#1877f2]/12 text-[#1877f2]'
+                                }`}
+                              >
+                                <Megaphone className="w-3 h-3" />
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-4">
                           <div className="flex items-center gap-2">
                             <UserAvatar
-                              name={deal.contact?.name || 'Contato'}
+                              name={contactName}
                               avatarUrl={deal.contact?.avatarUrl}
                               size="xs"
                               showBorder={false}
                             />
                             <div className="min-w-0">
                               <span className="block truncate max-w-[180px]">
-                                {deal.contact?.name || 'Contato'}
+                                {contactName}
                               </span>
                               {(() => {
                                 const preview = deal.conversationId
