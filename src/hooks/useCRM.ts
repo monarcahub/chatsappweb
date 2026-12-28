@@ -9,6 +9,7 @@ import {
   CRMAgentOption,
   CRMContactSummary,
   CRMConversationOption,
+  CRMCustomerMessagePreview,
   CRMDeal,
   CRMPipeline,
   CRMStageHistoryItem,
@@ -21,7 +22,9 @@ import {
   buildDealInsertPayload,
   buildDealUpdatePayload,
   computeNextStageDealPosition,
+  formatCRMMessagePreviewText,
   formatSupabaseDealError,
+  isCustomerOriginMessageRow,
   isValidAuthorizedAccountId,
   sortContactDealsForPanel,
   sortDealsInStage,
@@ -321,6 +324,44 @@ export function useCRM({
         }
       }
 
+      // Batch fetch latest customer-origin message preview per linked conversation (RLS + account_id scoped)
+      const lastCustomerMsgMap = new Map<string, CRMCustomerMessagePreview>();
+      const dealAccountIds = Array.from(
+        new Set(rawDeals.map((d) => d.accountId).filter((id) => UUID_REGEX.test(id)))
+      );
+      if (conversationIds.length > 0 && dealAccountIds.length > 0) {
+        for (let i = 0; i < conversationIds.length; i += 80) {
+          const chunk = conversationIds.slice(i, i + 80);
+          try {
+            const { data: msgRows } = await supabase
+              .from('messages')
+              .select('conversation_id, account_id, sender_type, content, content_type, metadata, created_at')
+              .in('account_id', dealAccountIds)
+              .in('conversation_id', chunk)
+              .in('sender_type', ['customer', 'contact', 'client', 'lead'])
+              .order('created_at', { ascending: false })
+              .limit(Math.min(chunk.length * 6, 480));
+
+            if (Array.isArray(msgRows)) {
+              for (const m of msgRows as any[]) {
+                const convId = String(m.conversation_id || '');
+                if (!convId || lastCustomerMsgMap.has(convId)) continue;
+                if (!isCustomerOriginMessageRow(m)) continue;
+                const createdAt = m.created_at ? String(m.created_at) : '';
+                if (!createdAt) continue;
+                lastCustomerMsgMap.set(convId, {
+                  text: formatCRMMessagePreviewText(m.content, m.content_type),
+                  contentType: m.content_type || 'text',
+                  createdAt,
+                });
+              }
+            }
+          } catch {
+            // Preview is best-effort; never block CRM loading if messages query fails
+          }
+        }
+      }
+
       return rawDeals.map((deal) => {
         const contact = contactsMap.get(deal.contactId) || null;
         const conv = deal.conversationId ? conversationsMap.get(deal.conversationId) : undefined;
@@ -347,6 +388,9 @@ export function useCRM({
           channelName,
           channelType,
           conversationStatus: conv?.status ?? null,
+          lastCustomerMessage: deal.conversationId
+            ? lastCustomerMsgMap.get(deal.conversationId) ?? null
+            : null,
         };
       });
     },
@@ -619,6 +663,7 @@ export function useCRM({
                           channelName: d.channelName,
                           channelType: d.channelType,
                           conversationStatus: d.conversationStatus,
+                          lastCustomerMessage: d.lastCustomerMessage,
                         }
                       : d
                   )
@@ -1134,6 +1179,7 @@ export function useCRM({
           channelName: existingDeal.channelName,
           channelType: existingDeal.channelType,
           conversationStatus: existingDeal.conversationStatus,
+          lastCustomerMessage: existingDeal.lastCustomerMessage,
         };
 
         if (isInCurrentDeals) {
@@ -1147,6 +1193,7 @@ export function useCRM({
                     channelName: d.channelName,
                     channelType: d.channelType,
                     conversationStatus: d.conversationStatus,
+                    lastCustomerMessage: d.lastCustomerMessage,
                   }
                 : d
             )
@@ -1231,6 +1278,7 @@ export function useCRM({
           channelName: existing.channelName,
           channelType: existing.channelType,
           conversationStatus: existing.conversationStatus,
+          lastCustomerMessage: existing.lastCustomerMessage,
         };
 
         setDeals((prev) =>
@@ -1243,6 +1291,7 @@ export function useCRM({
                   channelName: d.channelName,
                   channelType: d.channelType,
                   conversationStatus: d.conversationStatus,
+                  lastCustomerMessage: d.lastCustomerMessage,
                 }
               : d
           )

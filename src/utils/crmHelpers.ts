@@ -61,6 +61,84 @@ export function toDateInputValue(dateStr?: string | null): string {
   return match ? match[1] : '';
 }
 
+const RAW_MEDIA_URL_REGEX = /^https?:\/\/[^\s]+$/i;
+const DATA_MEDIA_URL_REGEX = /^data:(image|audio|video|application)\//i;
+
+export function formatCRMMessagePreviewText(
+  content?: string | null,
+  contentType?: string | null
+): string {
+  const type = String(contentType || 'text').trim().toLowerCase();
+  const raw = typeof content === 'string' ? content.replace(/\s+/g, ' ').trim() : '';
+  const isOnlyUrl = RAW_MEDIA_URL_REGEX.test(raw) || DATA_MEDIA_URL_REGEX.test(raw);
+
+  if (type === 'audio' || type === 'voice' || type === 'ptt') {
+    return '🎤 Áudio';
+  }
+  if (type === 'image') {
+    return raw && !isOnlyUrl ? `📷 ${raw}` : '📷 Imagem';
+  }
+  if (type === 'video') {
+    return raw && !isOnlyUrl ? `🎬 ${raw}` : '🎬 Vídeo';
+  }
+  if (type === 'document' || type === 'file') {
+    return raw && !isOnlyUrl ? `📄 ${raw}` : '📄 Documento';
+  }
+  if (type === 'sticker') {
+    return '😊 Figurinha';
+  }
+  if (type === 'gif') {
+    return 'GIF';
+  }
+  if (type === 'location') {
+    return raw && !isOnlyUrl ? `📍 ${raw}` : '📍 Localização';
+  }
+  if (type === 'contact') {
+    return raw && !isOnlyUrl ? `👤 ${raw}` : '👤 Contato';
+  }
+  if (type === 'call' || type === 'voice_call') {
+    return '📞 Ligação';
+  }
+
+  if (isOnlyUrl) {
+    if (/\.(ogg|opus|mp3|wav|m4a|aac)(\?|$)/i.test(raw)) return '🎤 Áudio';
+    if (/\.(jpg|jpeg|png|webp|avif|bmp)(\?|$)/i.test(raw)) return '📷 Imagem';
+    if (/\.(mp4|webm|mov)(\?|$)/i.test(raw)) return '🎬 Vídeo';
+    if (/\.(pdf|docx?|xlsx?|pptx?|zip)(\?|$)/i.test(raw)) return '📄 Documento';
+  }
+
+  return raw || 'Mensagem';
+}
+
+export function isCustomerOriginMessageRow(row: {
+  sender_type?: string | null;
+  senderType?: string | null;
+  metadata?: Record<string, any> | null;
+  from_me?: boolean | null;
+}): boolean {
+  const rawSender = String(row.sender_type ?? row.senderType ?? '').trim().toLowerCase();
+  if (rawSender !== 'customer' && rawSender !== 'contact' && rawSender !== 'client' && rawSender !== 'lead') {
+    return false;
+  }
+  const meta = row.metadata && typeof row.metadata === 'object' ? row.metadata : {};
+  if (
+    row.from_me === true ||
+    meta.fromMe === true ||
+    meta.from_me === true ||
+    meta.is_from_me === true ||
+    meta.viaCoexistence === true ||
+    meta.isSystemEvent === true ||
+    meta.is_system_event === true ||
+    meta.isStatusEvent === true ||
+    meta.is_status_event === true ||
+    meta.isReadReceipt === true ||
+    meta.is_read_receipt === true
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export function isValidAuthorizedAccountId(
   accountId: string | undefined | null,
   authorizedAccountIds: string[]

@@ -14,9 +14,11 @@ import {
   findExistingOpenDeal,
   formatBRL,
   formatConversionRate,
+  formatCRMMessagePreviewText,
   formatExpectedCloseDate,
   formatSupabaseDealError,
   getStagesForDealPipeline,
+  isCustomerOriginMessageRow,
   isDealValueDifferent,
   isValidAuthorizedAccountId,
   parseDealValueInput,
@@ -26,9 +28,11 @@ import {
 import { LeftNavRail } from '../src/components/LeftNavRail';
 import { TopMoreMenuDropdown } from '../src/components/TopMoreMenuDropdown';
 import { CRMView } from '../src/components/crm/CRMView';
+import { CRMDealDetailDrawer } from '../src/components/crm/CRMDealDetailDrawer';
 import { CRMFunnelSettingsModal } from '../src/components/crm/CRMFunnelSettingsModal';
 import { RightPanel } from '../src/components/RightPanel';
-import { Account, Contact, CRMDeal, CRMPipeline, CRMStageItem } from '../src/types';
+import { WhatsAppWindowSnapshot } from '../src/utils/whatsappWindow';
+import { Account, Contact, CRMDeal, CRMPipeline, CRMStageItem, Message } from '../src/types';
 
 const ACCOUNT_A = '11111111-1111-4111-8111-111111111111';
 const ACCOUNT_B = '22222222-2222-4222-8222-222222222222';
@@ -789,4 +793,211 @@ test('RightPanel unificado exibe etapa/valor reais do CRM, seletor múltiplo, em
   assert.match(legacyHtml, /Funil legado/);
   assert.doesNotMatch(legacyHtml, /id="right-panel-sync-badge"/);
   assert.match(legacyHtml, /1\. Novo Lead/);
+});
+
+test('CRM: formatCRMMessagePreviewText e isCustomerOriginMessageRow filtram mensagens do cliente', () => {
+  assert.equal(formatCRMMessagePreviewText('Olá, quero orçamento!', 'text'), 'Olá, quero orçamento!');
+  assert.equal(formatCRMMessagePreviewText('https://cdn.site/audio.ogg', 'audio'), '🎤 Áudio');
+  assert.equal(formatCRMMessagePreviewText('https://cdn.site/foto.jpg', 'image'), '📷 Imagem');
+  assert.equal(formatCRMMessagePreviewText('Olha esse modelo', 'image'), '📷 Olha esse modelo');
+  assert.equal(formatCRMMessagePreviewText('https://cdn.site/proposta.pdf', 'document'), '📄 Documento');
+  assert.equal(formatCRMMessagePreviewText('', 'sticker'), '😊 Figurinha');
+  assert.equal(formatCRMMessagePreviewText('', 'call'), '📞 Ligação');
+  assert.equal(formatCRMMessagePreviewText('https://cdn.site/video.mp4', 'text'), '🎬 Vídeo');
+
+  assert.equal(isCustomerOriginMessageRow({ sender_type: 'customer' }), true);
+  assert.equal(isCustomerOriginMessageRow({ senderType: 'contact' }), true);
+  assert.equal(isCustomerOriginMessageRow({ sender_type: 'agent' }), false);
+  assert.equal(isCustomerOriginMessageRow({ sender_type: 'ai' }), false);
+  assert.equal(isCustomerOriginMessageRow({ sender_type: 'system' }), false);
+  assert.equal(isCustomerOriginMessageRow({ sender_type: 'customer', metadata: { fromMe: true } }), false);
+  assert.equal(isCustomerOriginMessageRow({ sender_type: 'customer', metadata: { viaCoexistence: true } }), false);
+  assert.equal(isCustomerOriginMessageRow({ sender_type: 'customer', metadata: { isReadReceipt: true } }), false);
+});
+
+test('CRMView exibe preview da última mensagem do cliente nos cards do Kanban (priorizando Realtime)', () => {
+  const convId = '88888888-8888-4888-8888-888888888881';
+  const dealWithPreview = makeDeal({
+    conversationId: convId,
+    lastCustomerMessage: {
+      text: 'Mensagem antiga hidratada do banco',
+      contentType: 'text',
+      createdAt: '2026-12-28T10:00:00.000Z',
+    },
+  });
+
+  const liveMessages: Record<string, Message[]> = {
+    [convId]: [
+      {
+        id: 'm1',
+        accountId: ACCOUNT_A,
+        conversationId: convId,
+        senderType: 'contact',
+        content: 'Vocês entregam hoje em SP?',
+        contentType: 'text',
+        status: 'delivered',
+        timestamp: '14:15',
+        createdAt: '2026-12-28T17:15:00.000Z',
+      },
+      {
+        id: 'm2',
+        accountId: ACCOUNT_A,
+        conversationId: convId,
+        senderType: 'agent',
+        content: 'Resposta do atendente que não deve substituir o preview do cliente',
+        contentType: 'text',
+        status: 'sent',
+        timestamp: '14:16',
+        createdAt: '2026-12-28T17:16:00.000Z',
+      },
+    ],
+  };
+
+  const html = renderToStaticMarkup(
+    <CRMView
+      darkMode={true}
+      isMobile={false}
+      currentAccount={SAMPLE_ACCOUNTS[0]}
+      availableAccounts={SAMPLE_ACCOUNTS}
+      pipelines={[SAMPLE_PIPELINE]}
+      selectedPipeline={SAMPLE_PIPELINE}
+      stages={SAMPLE_STAGES}
+      deals={[dealWithPreview]}
+      agents={[]}
+      channels={[]}
+      isLoading={false}
+      error={null}
+      actionError={null}
+      pendingDealIds={new Set()}
+      isAdminForCurrentPipeline={false}
+      onClearActionError={() => {}}
+      onBackToChats={() => {}}
+      onSelectPipeline={() => {}}
+      onRefresh={() => {}}
+      onOpenConversation={() => {}}
+      searchContactsForAccount={async () => []}
+      loadAccountCreationContext={async () => ({
+        pipelines: [],
+        stages: [],
+        channels: [],
+        agents: [],
+      })}
+      loadConversationsForContact={async () => []}
+      createDeal={async () => ({ success: false })}
+      moveDealStage={async () => ({ success: true })}
+      updateDeal={async () => ({ success: true })}
+      loadDealDetailsData={async () => ({ activities: [], history: [] })}
+      addDealNote={async () => ({ success: false })}
+      renamePipeline={async () => ({ success: true })}
+      updateStageSettings={async () => ({ success: true })}
+      reorderStages={async () => ({ success: true })}
+      createStage={async () => ({ success: true })}
+      openDealByIdInWorkspace={async () => null}
+      messagesByConv={liveMessages}
+    />
+  );
+
+  assert.match(html, /Vocês entregam hoje em SP\?/);
+  assert.doesNotMatch(html, /Resposta do atendente que não deve substituir/);
+  assert.doesNotMatch(html, /Mensagem antiga hidratada do banco/);
+});
+
+test('CRMDealDetailDrawer exibe preview da conversa acima de Anotações comerciais com envio rápido e bloqueio de janela 24h', () => {
+  const nowMs = Date.parse('2026-12-28T18:00:00.000Z');
+  const deal = makeDeal();
+  const sampleMsgs: Message[] = [
+    {
+      id: 'm-in',
+      accountId: ACCOUNT_A,
+      conversationId: deal.conversationId!,
+      senderType: 'contact',
+      content: 'Qual o prazo de instalação?',
+      contentType: 'text',
+      status: 'delivered',
+      timestamp: '14:00',
+      createdAt: '2026-12-28T17:00:00.000Z',
+    },
+    {
+      id: 'm-out',
+      accountId: ACCOUNT_A,
+      conversationId: deal.conversationId!,
+      senderType: 'ai',
+      content: 'Instalamos em até 48h úteis.',
+      contentType: 'text',
+      status: 'read',
+      timestamp: '14:01',
+      createdAt: '2026-12-28T17:01:00.000Z',
+    },
+  ];
+
+  // Janela aberta -> preview acima de Anotações comerciais e envio rápido habilitado
+  const openSnapshot: WhatsAppWindowSnapshot = {
+    channelClassification: 'meta_official',
+    isApplicable: true,
+    lastInteractionAtMs: nowMs - 2 * 60 * 60 * 1000,
+    expiresAtMs: nowMs + 22 * 60 * 60 * 1000,
+    serverNowOffsetMs: 0,
+    source: 'rpc',
+    checkedAtMs: nowMs,
+    seq: 1,
+  };
+
+  const openHtml = renderToStaticMarkup(
+    <CRMDealDetailDrawer
+      deal={deal}
+      stages={SAMPLE_STAGES}
+      agents={[]}
+      darkMode={true}
+      onClose={() => {}}
+      onOpenConversation={() => {}}
+      onUpdateDeal={async () => ({ success: true })}
+      onRequestStageMove={() => {}}
+      loadDealDetailsData={async () => ({ activities: [], history: [] })}
+      addDealNote={async () => ({ success: false })}
+      conversationMessages={sampleMsgs}
+      windowSnapshot={openSnapshot}
+      onSendMessage={async () => ({ ok: true })}
+      currentTimeMs={nowMs}
+    />
+  );
+
+  const previewIdx = openHtml.indexOf('id="crm-deal-conversation-preview"');
+  const notesIdx = openHtml.indexOf('Anotações comerciais');
+  assert.ok(previewIdx > 0, 'preview da conversa deve estar renderizado');
+  assert.ok(notesIdx > previewIdx, 'preview da conversa deve ficar acima de Anotações comerciais');
+  assert.match(openHtml, /Qual o prazo de instalação\?/);
+  assert.match(openHtml, /Instalamos em até 48h úteis\./);
+  assert.match(openHtml, /id="crm-deal-window-badge"/);
+  assert.match(openHtml, /data-window-status="open"/);
+  assert.match(openHtml, /id="crm-quick-message-input"/);
+  assert.doesNotMatch(openHtml, /id="crm-deal-window-blocked-banner"/);
+
+  // Janela expirada -> bloqueia envio rápido e exibe aviso
+  const expiredSnapshot: WhatsAppWindowSnapshot = {
+    ...openSnapshot,
+    lastInteractionAtMs: nowMs - 26 * 60 * 60 * 1000,
+    expiresAtMs: nowMs - 2 * 60 * 60 * 1000,
+  };
+  const expiredHtml = renderToStaticMarkup(
+    <CRMDealDetailDrawer
+      deal={deal}
+      stages={SAMPLE_STAGES}
+      agents={[]}
+      darkMode={true}
+      onClose={() => {}}
+      onOpenConversation={() => {}}
+      onUpdateDeal={async () => ({ success: true })}
+      onRequestStageMove={() => {}}
+      loadDealDetailsData={async () => ({ activities: [], history: [] })}
+      addDealNote={async () => ({ success: false })}
+      conversationMessages={sampleMsgs}
+      windowSnapshot={expiredSnapshot}
+      onSendMessage={async () => ({ ok: false })}
+      currentTimeMs={nowMs}
+    />
+  );
+  assert.match(expiredHtml, /data-window-status="expired"/);
+  assert.match(expiredHtml, /id="crm-deal-window-blocked-banner"/);
+  assert.match(expiredHtml, /id="crm-quick-message-input"[^>]*disabled=""/);
+  assert.match(expiredHtml, /id="crm-quick-message-send"[^>]*disabled=""/);
 });

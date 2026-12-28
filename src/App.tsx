@@ -191,6 +191,8 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
     lastCustomerInteractionByConv,
     windowSnapshotsByConv,
     windowLoadingByConv,
+    refreshWhatsAppWindow,
+    loadMessagesForConversation,
   } = useSupabaseChat(null, currentAccount?.id || '', user, availableAccounts);
 
   const {
@@ -990,6 +992,13 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
             initialOpenSettingsTrigger={crmSettingsTrigger}
             initialOpenDealId={crmInitialOpenDealId}
             onConsumeInitialDealId={() => setCrmInitialOpenDealId(null)}
+            messagesByConv={messages}
+            conversations={conversations}
+            windowSnapshotsByConv={windowSnapshotsByConv}
+            windowLoadingByConv={windowLoadingByConv}
+            onLoadConversationMessages={loadMessagesForConversation}
+            onRefreshWindow={refreshWhatsAppWindow}
+            onSendMessage={sendMessage}
           />
         ) : (
           <>

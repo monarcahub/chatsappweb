@@ -38,11 +38,13 @@ import {
 } from 'lucide-react';
 import {
   Account,
+  Conversation,
   CRMActivity,
   CRMAgentOption,
   CRMContactSummary,
   CRMConversationOption,
   CRMCreateDealDraft,
+  CRMCustomerMessagePreview,
   CRMDeal,
   CRMFilters,
   CRMPeriodFilter,
@@ -50,16 +52,25 @@ import {
   CRMStageHistoryItem,
   CRMStageItem,
   CRMStageType,
+  Message,
+  MessageContentType,
 } from '../../types';
 import { ChannelSummary } from '../../utils/channelDisplay';
+import { WhatsAppWindowSnapshot } from '../../utils/whatsappWindow';
+import {
+  formatSaoPauloTime,
+  getChatDateSeparatorLabel,
+} from '../../utils/dateFormat';
 import {
   computeCRMKpiMetrics,
   filterCRMDeals,
   formatBRL,
   formatConversionRate,
+  formatCRMMessagePreviewText,
   formatExpectedCloseDate,
   getDealStatusLabel,
   getStageTypeLabel,
+  isCustomerOriginMessageRow,
   sortDealsInStage,
 } from '../../utils/crmHelpers';
 import {
@@ -145,6 +156,30 @@ interface CRMViewProps {
   initialOpenSettingsTrigger?: number;
   initialOpenDealId?: string | null;
   onConsumeInitialDealId?: () => void;
+  messagesByConv?: Record<string, Message[]>;
+  conversations?: Conversation[];
+  windowSnapshotsByConv?: Record<string, WhatsAppWindowSnapshot>;
+  windowLoadingByConv?: Record<string, boolean>;
+  onLoadConversationMessages?: (conversationId: string) => void | Promise<void>;
+  onRefreshWindow?: (
+    conversationId: string,
+    options?: { channelId?: string | null; accountId?: string | null }
+  ) => void | Promise<unknown>;
+  onSendMessage?: (
+    conversationId: string,
+    text: string,
+    contentType?: MessageContentType,
+    mediaUrl?: string,
+    metadata?: Record<string, any>
+  ) => void | Promise<{ ok?: boolean; blocked?: boolean; reason?: string; error?: string } | void>;
+}
+
+function formatShortPreviewTimestamp(createdAt?: string | null): string {
+  if (!createdAt) return '';
+  const { label, formattedDate } = getChatDateSeparatorLabel(createdAt);
+  if (label === 'Hoje') return formatSaoPauloTime(createdAt);
+  if (label === 'Ontem') return 'Ontem';
+  return formattedDate.slice(0, 5); // dd/MM
 }
 
 const DEFAULT_FILTERS: CRMFilters = {
@@ -161,6 +196,7 @@ interface DealCardContentProps {
   darkMode: boolean;
   isPending: boolean;
   isOverlay?: boolean;
+  lastCustomerMessage?: CRMCustomerMessagePreview | null;
   onOpenDetails: (deal: CRMDeal) => void;
   onOpenConversation: (conversationId: string) => void;
   onRequestStageMove: (deal: CRMDeal, targetStage: CRMStageItem) => void;
@@ -172,6 +208,7 @@ const DealCardContent: React.FC<DealCardContentProps> = ({
   darkMode,
   isPending,
   isOverlay = false,
+  lastCustomerMessage,
   onOpenDetails,
   onOpenConversation,
   onRequestStageMove,
@@ -179,6 +216,7 @@ const DealCardContent: React.FC<DealCardContentProps> = ({
   const [menuOpen, setMenuOpen] = useState(false);
   const [moveSubmenuOpen, setMoveSubmenuOpen] = useState(false);
 
+  const effectivePreview = lastCustomerMessage ?? deal.lastCustomerMessage ?? null;
   const contactName = deal.contact?.name || 'Contato';
   const formattedDate = deal.expectedCloseDate
     ? formatExpectedCloseDate(deal.expectedCloseDate)
@@ -368,6 +406,31 @@ const DealCardContent: React.FC<DealCardContentProps> = ({
         )}
       </div>
 
+      {/* Last customer message preview */}
+      {effectivePreview && effectivePreview.text && (
+        <div
+          className={`mt-2 px-2 py-1.5 rounded-lg border-l-2 border-[#00a884]/70 ${
+            darkMode ? 'bg-[#182229] text-[#d1d7db]' : 'bg-[#f0f2f5] text-[#3b4a54]'
+          }`}
+          title={effectivePreview.text}
+        >
+          <div className="flex items-start justify-between gap-2">
+            <p className="text-[11px] leading-snug line-clamp-2 min-w-0 flex-1">
+              {effectivePreview.text}
+            </p>
+            {effectivePreview.createdAt && (
+              <span
+                className={`text-[9px] tabular-nums shrink-0 mt-0.5 ${
+                  darkMode ? 'text-[#8696a0]' : 'text-[#667781]'
+                }`}
+              >
+                {formatShortPreviewTimestamp(effectivePreview.createdAt)}
+              </span>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Unboxed inline metadata */}
       {(metadataParts.length > 0 || formattedDate) && (
         <div
@@ -456,6 +519,7 @@ interface KanbanStageColumnProps {
   darkMode: boolean;
   pendingDealIds: Set<string>;
   allStages: CRMStageItem[];
+  lastCustomerMessageByConv: Map<string, CRMCustomerMessagePreview>;
   onAddDealInStage: (stageId: string) => void;
   onOpenDetails: (deal: CRMDeal) => void;
   onOpenConversation: (conversationId: string) => void;
@@ -468,6 +532,7 @@ const KanbanStageColumn: React.FC<KanbanStageColumnProps> = ({
   darkMode,
   pendingDealIds,
   allStages,
+  lastCustomerMessageByConv,
   onAddDealInStage,
   onOpenDetails,
   onOpenConversation,
@@ -567,6 +632,11 @@ const KanbanStageColumn: React.FC<KanbanStageColumnProps> = ({
                 stages={allStages}
                 darkMode={darkMode}
                 isPending={pendingDealIds.has(deal.id)}
+                lastCustomerMessage={
+                  deal.conversationId
+                    ? lastCustomerMessageByConv.get(deal.conversationId) ?? deal.lastCustomerMessage
+                    : deal.lastCustomerMessage
+                }
                 onOpenDetails={onOpenDetails}
                 onOpenConversation={onOpenConversation}
                 onRequestStageMove={onRequestStageMove}
@@ -616,6 +686,13 @@ export const CRMView: React.FC<CRMViewProps> = ({
   initialOpenSettingsTrigger = 0,
   initialOpenDealId = null,
   onConsumeInitialDealId,
+  messagesByConv,
+  conversations,
+  windowSnapshotsByConv,
+  windowLoadingByConv,
+  onLoadConversationMessages,
+  onRefreshWindow,
+  onSendMessage,
 }) => {
   const [viewMode, setViewMode] = useState<'kanban' | 'list'>('kanban');
   const [filters, setFilters] = useState<CRMFilters>(DEFAULT_FILTERS);
@@ -672,6 +749,65 @@ export const CRMView: React.FC<CRMViewProps> = ({
     () => deals.find((d) => d.id === selectedDealId) || null,
     [deals, selectedDealId]
   );
+
+  // Merge live Realtime messages + hydrated preview + conversation lastMessage (customer-origin only)
+  const lastCustomerMessageByConv = useMemo(() => {
+    const map = new Map<string, CRMCustomerMessagePreview>();
+
+    if (Array.isArray(conversations)) {
+      for (const conv of conversations) {
+        const lm = conv.lastMessage;
+        if (!lm) continue;
+        if (lm.senderType === 'contact' || lm.senderType === 'customer') {
+          const ts = conv.lastMessageAt || conv.updatedAt || '';
+          if (ts) {
+            map.set(conv.id, {
+              text: formatCRMMessagePreviewText(lm.text, lm.contentType),
+              contentType: lm.contentType,
+              createdAt: ts,
+            });
+          }
+        }
+      }
+    }
+
+    for (const deal of deals) {
+      if (deal.conversationId && deal.lastCustomerMessage) {
+        const existing = map.get(deal.conversationId);
+        const existingMs = existing ? Date.parse(existing.createdAt) || 0 : 0;
+        const hydratedMs = Date.parse(deal.lastCustomerMessage.createdAt) || 0;
+        if (!existing || hydratedMs >= existingMs) {
+          map.set(deal.conversationId, deal.lastCustomerMessage);
+        }
+      }
+    }
+
+    if (messagesByConv) {
+      for (const [convId, list] of Object.entries(messagesByConv)) {
+        if (!Array.isArray(list) || list.length === 0) continue;
+        for (let i = list.length - 1; i >= 0; i -= 1) {
+          const m = list[i];
+          if (!isCustomerOriginMessageRow(m)) continue;
+          const ts = m.createdAt || '';
+          if (ts) {
+            map.set(convId, {
+              text: formatCRMMessagePreviewText(m.content, m.contentType),
+              contentType: m.contentType,
+              createdAt: ts,
+            });
+          }
+          break;
+        }
+      }
+    }
+
+    return map;
+  }, [conversations, deals, messagesByConv]);
+
+  const selectedDealChannel = useMemo(() => {
+    if (!selectedDeal?.channelId) return null;
+    return channels.find((c) => c.id === selectedDeal.channelId) || null;
+  }, [channels, selectedDeal?.channelId]);
 
   const activeDragDeal = useMemo(
     () => deals.find((d) => d.id === activeDragDealId) || null,
@@ -1202,6 +1338,7 @@ export const CRMView: React.FC<CRMViewProps> = ({
                   darkMode={darkMode}
                   pendingDealIds={pendingDealIds}
                   allStages={stages}
+                  lastCustomerMessageByConv={lastCustomerMessageByConv}
                   onAddDealInStage={(stId) => openCreateModal(stId)}
                   onOpenDetails={(d) => setSelectedDealId(d.id)}
                   onOpenConversation={onOpenConversation}
@@ -1219,6 +1356,12 @@ export const CRMView: React.FC<CRMViewProps> = ({
                     darkMode={darkMode}
                     isPending={false}
                     isOverlay
+                    lastCustomerMessage={
+                      activeDragDeal.conversationId
+                        ? lastCustomerMessageByConv.get(activeDragDeal.conversationId) ??
+                          activeDragDeal.lastCustomerMessage
+                        : activeDragDeal.lastCustomerMessage
+                    }
                     onOpenDetails={() => {}}
                     onOpenConversation={() => {}}
                     onRequestStageMove={() => {}}
@@ -1281,9 +1424,28 @@ export const CRMView: React.FC<CRMViewProps> = ({
                               size="xs"
                               showBorder={false}
                             />
-                            <span className="truncate max-w-[160px]">
-                              {deal.contact?.name || 'Contato'}
-                            </span>
+                            <div className="min-w-0">
+                              <span className="block truncate max-w-[180px]">
+                                {deal.contact?.name || 'Contato'}
+                              </span>
+                              {(() => {
+                                const preview = deal.conversationId
+                                  ? lastCustomerMessageByConv.get(deal.conversationId) ??
+                                    deal.lastCustomerMessage
+                                  : deal.lastCustomerMessage;
+                                if (!preview?.text) return null;
+                                return (
+                                  <span
+                                    className={`block truncate max-w-[200px] text-[10px] ${
+                                      darkMode ? 'text-[#8696a0]' : 'text-[#667781]'
+                                    }`}
+                                    title={preview.text}
+                                  >
+                                    {preview.text}
+                                  </span>
+                                );
+                              })()}
+                            </div>
                           </div>
                         </td>
                         <td className="py-3 px-4">
@@ -1379,6 +1541,25 @@ export const CRMView: React.FC<CRMViewProps> = ({
         onRequestStageMove={(d, target) => handleRequestStageMove(d, target)}
         loadDealDetailsData={loadDealDetailsData}
         addDealNote={addDealNote}
+        conversationMessages={
+          selectedDeal?.conversationId && messagesByConv
+            ? messagesByConv[selectedDeal.conversationId] || []
+            : []
+        }
+        channel={selectedDealChannel}
+        windowSnapshot={
+          selectedDeal?.conversationId && windowSnapshotsByConv
+            ? windowSnapshotsByConv[selectedDeal.conversationId]
+            : undefined
+        }
+        isWindowLoading={
+          selectedDeal?.conversationId && windowLoadingByConv
+            ? Boolean(windowLoadingByConv[selectedDeal.conversationId])
+            : false
+        }
+        onLoadConversationMessages={onLoadConversationMessages}
+        onRefreshWindow={onRefreshWindow}
+        onSendMessage={onSendMessage}
       />
 
       <CRMStageTransitionModal

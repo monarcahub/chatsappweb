@@ -331,6 +331,12 @@ export interface CRMContactSummary {
   avatarUrl?: string;
 }
 
+export interface CRMCustomerMessagePreview {
+  text: string;
+  contentType?: MessageContentType;
+  createdAt: string;
+}
+
 export interface CRMDeal {
   id: string;
   accountId: string;
@@ -356,6 +362,7 @@ export interface CRMDeal {
   channelName?: string | null;
   channelType?: ChannelType | null;
   conversationStatus?: ConversationStatus | null;
+  lastCustomerMessage?: CRMCustomerMessagePreview | null;
 }
 
 export interface CRMActivity {

@@ -4949,5 +4949,6 @@ export function useSupabaseChat(
     windowSnapshotsByConv,
     windowLoadingByConv,
     refreshWhatsAppWindow,
+    loadMessagesForConversation,
   };
 }
