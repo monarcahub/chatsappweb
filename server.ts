@@ -2104,12 +2104,42 @@ app.options('/api/audio-proxy', (req, res) => {
   res.sendStatus(204);
 });
 
+function isSafeExternalAudioProxyUrl(rawUrl: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return false;
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (
+    host === 'localhost' ||
+    host === '::1' ||
+    host === '0.0.0.0' ||
+    host.endsWith('.local') ||
+    /^127\./.test(host) ||
+    /^10\./.test(host) ||
+    /^169\.254\./.test(host) ||
+    /^192\.168\./.test(host) ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+  ) {
+    return false;
+  }
+  return true;
+}
+
 app.get('/api/audio-proxy', async (req, res) => {
   const audioUrl = req.query.url as string;
   const requestedFormat = (req.query.format as string) || 'auto';
 
   if (!audioUrl) {
     return res.status(400).json({ error: 'URL do áudio é obrigatória' });
+  }
+  if (!isSafeExternalAudioProxyUrl(audioUrl)) {
+    return res.status(400).json({ error: 'URL de áudio inválida ou não permitida' });
   }
 
   try {

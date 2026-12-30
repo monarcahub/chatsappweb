@@ -173,7 +173,16 @@ interface CRMViewProps {
     contentType?: MessageContentType,
     mediaUrl?: string,
     metadata?: Record<string, any>
-  ) => void | Promise<{ ok?: boolean; blocked?: boolean; reason?: string; error?: string } | void>;
+  ) =>
+    | void
+    | Promise<{
+        ok?: boolean;
+        blocked?: boolean;
+        reason?: string;
+        error?: string;
+        status?: string;
+        messageId?: string;
+      } | void>;
 }
 
 function formatShortPreviewTimestamp(createdAt?: string | null): string {

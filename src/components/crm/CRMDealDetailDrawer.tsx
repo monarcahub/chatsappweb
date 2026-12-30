@@ -23,6 +23,7 @@ import {
   ChevronUp,
   ArrowRight,
   SlidersHorizontal,
+  Mic,
 } from 'lucide-react';
 import {
   CRMActivity,
@@ -34,6 +35,14 @@ import {
   MessageContentType,
 } from '../../types';
 import { UserAvatar } from '../UserAvatar';
+import { AudioPlayer } from '../AudioPlayer';
+import { AudioRecorderBar } from '../AudioRecorderBar';
+import { useAudioRecorder, RecordedAudio } from '../../hooks/useAudioRecorder';
+import {
+  formatAudioSeconds,
+  isAudioMessageRecord,
+  uploadAudioToPrivateStorage,
+} from '../../utils/audioMedia';
 import {
   formatBRL,
   formatCRMMessagePreviewText,
@@ -96,7 +105,19 @@ interface CRMDealDetailDrawerProps {
     contentType?: MessageContentType,
     mediaUrl?: string,
     metadata?: Record<string, any>
-  ) => void | Promise<{ ok?: boolean; blocked?: boolean; reason?: string; error?: string } | void>;
+  ) =>
+    | void
+    | Promise<
+        | {
+            ok?: boolean;
+            blocked?: boolean;
+            reason?: string;
+            error?: string;
+            status?: string;
+            messageId?: string;
+          }
+        | void
+      >;
   currentTimeMs?: number;
 }
 
@@ -157,6 +178,7 @@ export const CRMDealDetailDrawer: React.FC<CRMDealDetailDrawerProps> = ({
   const [quickMsgFeedback, setQuickMsgFeedback] = useState<string | null>(null);
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const noteInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const audioRecorder = useAudioRecorder(deal?.conversationId || null);
 
   useEffect(() => {
     if (!deal) return;
@@ -377,6 +399,82 @@ export const CRMDealDetailDrawer: React.FC<CRMDealDetailDrawerProps> = ({
       setQuickMsgError(err?.message || 'Erro ao enviar mensagem.');
     } finally {
       setIsSendingQuickMsg(false);
+    }
+  };
+
+  const handleStartQuickAudioRecording = async () => {
+    if (!deal.conversationId || !onSendMessage) return;
+    if (isQuickSendBlocked) return;
+    setQuickMsgError(null);
+    setQuickMsgFeedback(null);
+    await audioRecorder.startRecording();
+  };
+
+  const handleSendQuickRecordedAudio = async (recorded: RecordedAudio) => {
+    if (!deal.conversationId || !onSendMessage) return;
+    if (isQuickSendBlocked) {
+      audioRecorder.cancelRecording();
+      setQuickMsgError(
+        isChannelUnknownBlocked
+          ? WHATSAPP_CHANNEL_UNKNOWN_MESSAGE
+          : WHATSAPP_WINDOW_EXPIRED_MESSAGE
+      );
+      return;
+    }
+
+    audioRecorder.setUploading(true);
+    audioRecorder.setUploadError(null);
+
+    const uploadRes = await uploadAudioToPrivateStorage({
+      blob: recorded.blob,
+      accountId: deal.accountId,
+      conversationId: deal.conversationId,
+      mimeType: recorded.mimeType,
+      fileName: recorded.fileName,
+      durationSeconds: recorded.durationSeconds,
+    });
+
+    if (!uploadRes.ok || !uploadRes.asset) {
+      audioRecorder.setUploadError(
+        uploadRes.error || 'Falha ao enviar áudio para o armazenamento seguro.'
+      );
+      return;
+    }
+
+    const asset = uploadRes.asset;
+    try {
+      const res = await onSendMessage(
+        deal.conversationId,
+        `Mensagem de voz (${asset.durationFormatted || formatAudioSeconds(recorded.durationSeconds)})`,
+        'audio',
+        asset.temporaryUrl,
+        {
+          messageId: asset.messageId,
+          fileName: asset.fileName,
+          fileSize: recorded.sizeFormatted,
+          sizeBytes: asset.sizeBytes,
+          mimeType: asset.mimeType,
+          durationSeconds: asset.durationSeconds,
+          audioDuration: asset.durationFormatted,
+          storageProvider: asset.storageProvider,
+          storageBucket: asset.storageBucket,
+          storagePath: asset.storagePath,
+          isVoiceNote: true,
+        }
+      );
+
+      if (res && (res.blocked || res.ok === false)) {
+        audioRecorder.setUploadError(
+          res.error || 'Não foi possível enviar o áudio pelo canal.'
+        );
+        return;
+      }
+
+      audioRecorder.cancelRecording();
+      setQuickMsgFeedback('Áudio enviado');
+      setTimeout(() => setQuickMsgFeedback(null), 2200);
+    } catch (err: any) {
+      audioRecorder.setUploadError(err?.message || 'Erro ao enviar áudio.');
     }
   };
 
@@ -867,13 +965,31 @@ export const CRMDealDetailDrawer: React.FC<CRMDealDetailDrawerProps> = ({
                         ? 'Atendente'
                         : null;
 
+                    const isAudio = isAudioMessageRecord({
+                      contentType: msg.contentType,
+                      mediaUrl: msg.mediaUrl,
+                      content: msg.content,
+                      metadata: msg.metadata,
+                    });
                     const isImage =
-                      msg.contentType === 'image' && isSafePreviewImageUrl(msg.mediaUrl);
+                      !isAudio &&
+                      msg.contentType === 'image' &&
+                      isSafePreviewImageUrl(msg.mediaUrl);
                     const hasNonTextMedia =
-                      msg.contentType && msg.contentType !== 'text' && !isImage;
+                      !isAudio &&
+                      msg.contentType &&
+                      msg.contentType !== 'text' &&
+                      !isImage;
                     const formattedPreview = hasNonTextMedia
                       ? formatCRMMessagePreviewText(msg.content, msg.contentType)
                       : msg.content;
+                    const effectiveAudioUrl = String(
+                      msg.mediaUrl ||
+                        msg.metadata?.mediaUrl ||
+                        msg.metadata?.media_url ||
+                        msg.metadata?.audioUrl ||
+                        ''
+                    ).trim();
 
                     return (
                       <React.Fragment key={msg.id}>
@@ -911,23 +1027,57 @@ export const CRMDealDetailDrawer: React.FC<CRMDealDetailDrawerProps> = ({
                                 {senderTag}
                               </span>
                             )}
-                            {isImage && (
-                              <img
-                                src={msg.mediaUrl}
-                                alt="Mídia enviada"
-                                className="rounded-md max-h-44 w-auto object-cover mb-1"
-                                loading="lazy"
+                            {isAudio ? (
+                              <AudioPlayer
+                                src={effectiveAudioUrl}
+                                duration={
+                                  msg.mediaDuration ||
+                                  msg.metadata?.audioDuration ||
+                                  msg.metadata?.durationFormatted ||
+                                  ''
+                                }
+                                senderType={msg.senderType}
+                                isMe={!isIncoming}
+                                darkMode={darkMode}
+                                messageId={msg.id}
+                                storageProvider={
+                                  msg.metadata?.storageProvider ||
+                                  msg.metadata?.storage_provider ||
+                                  null
+                                }
+                                storageBucket={
+                                  msg.metadata?.storageBucket ||
+                                  msg.metadata?.storage_bucket ||
+                                  null
+                                }
+                                storagePath={
+                                  msg.metadata?.storagePath ||
+                                  msg.metadata?.storage_path ||
+                                  null
+                                }
+                                compact
                               />
-                            )}
-                            {(!isImage ||
-                              (msg.content && !/^https?:\/\//i.test(msg.content.trim()))) && (
-                              <div className="whitespace-pre-wrap break-words leading-snug">
-                                {hasNonTextMedia ? (
-                                  <span>{formattedPreview}</span>
-                                ) : (
-                                  <WhatsAppFormattedText text={formattedPreview || ''} />
+                            ) : (
+                              <>
+                                {isImage && (
+                                  <img
+                                    src={msg.mediaUrl}
+                                    alt="Mídia enviada"
+                                    className="rounded-md max-h-44 w-auto object-cover mb-1"
+                                    loading="lazy"
+                                  />
                                 )}
-                              </div>
+                                {(!isImage ||
+                                  (msg.content && !/^https?:\/\//i.test(msg.content.trim()))) && (
+                                  <div className="whitespace-pre-wrap break-words leading-snug">
+                                    {hasNonTextMedia ? (
+                                      <span>{formattedPreview}</span>
+                                    ) : (
+                                      <WhatsAppFormattedText text={formattedPreview || ''} />
+                                    )}
+                                  </div>
+                                )}
+                              </>
                             )}
                             <div
                               className={`text-[9px] text-right mt-0.5 tabular-nums ${
@@ -985,65 +1135,93 @@ export const CRMDealDetailDrawer: React.FC<CRMDealDetailDrawerProps> = ({
                   </div>
                 )}
 
-                {onSendMessage && (
-                  <form onSubmit={handleSendQuickMessage} className="space-y-1">
-                    <div className="flex items-end gap-2">
-                      <textarea
-                        id="crm-quick-message-input"
-                        rows={1}
-                        value={quickMsgInput}
-                        disabled={isQuickSendBlocked || isSendingQuickMsg}
-                        onChange={(e) => setQuickMsgInput(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter' && !e.shiftKey) {
-                            e.preventDefault();
-                            void handleSendQuickMessage();
+                {onSendMessage && audioRecorder.isActive ? (
+                  <AudioRecorderBar
+                    recorder={audioRecorder}
+                    darkMode={darkMode}
+                    compact
+                    disabled={isQuickSendBlocked}
+                    onSend={handleSendQuickRecordedAudio}
+                  />
+                ) : (
+                  onSendMessage && (
+                    <form onSubmit={handleSendQuickMessage} className="space-y-1">
+                      <div className="flex items-end gap-2">
+                        <textarea
+                          id="crm-quick-message-input"
+                          rows={1}
+                          value={quickMsgInput}
+                          disabled={isQuickSendBlocked || isSendingQuickMsg}
+                          onChange={(e) => setQuickMsgInput(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' && !e.shiftKey) {
+                              e.preventDefault();
+                              void handleSendQuickMessage();
+                            }
+                          }}
+                          placeholder={
+                            isQuickSendBlocked
+                              ? 'Envio bloqueado para este canal/janela.'
+                              : 'Enviar mensagem rápida...'
                           }
-                        }}
-                        placeholder={
-                          isQuickSendBlocked
-                            ? 'Envio bloqueado para este canal/janela.'
-                            : 'Enviar mensagem rápida...'
-                        }
-                        className={`${inputClass} resize-none flex-1 min-h-[38px] max-h-24 disabled:opacity-60`}
-                      />
-                      <button
-                        id="crm-quick-message-send"
-                        type="submit"
-                        disabled={
-                          isQuickSendBlocked || isSendingQuickMsg || !quickMsgInput.trim()
-                        }
-                        className="px-3 py-2 rounded-lg bg-[#00a884] hover:bg-[#02906f] text-white text-xs font-semibold inline-flex items-center justify-center transition-colors cursor-pointer disabled:opacity-50 shrink-0 h-[38px]"
-                        title="Enviar mensagem rápida"
-                        aria-label="Enviar mensagem rápida"
-                      >
-                        {isSendingQuickMsg ? (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          className={`${inputClass} resize-none flex-1 min-h-[38px] max-h-24 disabled:opacity-60`}
+                        />
+                        {quickMsgInput.trim() || isQuickSendBlocked ? (
+                          <button
+                            id="crm-quick-message-send"
+                            type="submit"
+                            disabled={
+                              isQuickSendBlocked || isSendingQuickMsg || !quickMsgInput.trim()
+                            }
+                            className="px-3 py-2 rounded-lg bg-[#00a884] hover:bg-[#02906f] text-white text-xs font-semibold inline-flex items-center justify-center transition-colors cursor-pointer disabled:opacity-50 shrink-0 h-[38px]"
+                            title="Enviar mensagem rápida"
+                            aria-label="Enviar mensagem rápida"
+                          >
+                            {isSendingQuickMsg ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Send className="w-3.5 h-3.5" />
+                            )}
+                          </button>
                         ) : (
-                          <Send className="w-3.5 h-3.5" />
+                          <button
+                            id="crm-send-voice-note"
+                            type="button"
+                            onClick={() => void handleStartQuickAudioRecording()}
+                            disabled={isQuickSendBlocked}
+                            className={`px-2.5 py-2 rounded-lg border inline-flex items-center justify-center transition-colors cursor-pointer disabled:opacity-50 shrink-0 h-[38px] ${
+                              darkMode
+                                ? 'bg-[#111b21] border-[#2f3b43] text-[#aebac1] hover:text-white hover:bg-[#2a3942]'
+                                : 'bg-white border-[#d1d7db] text-[#54656f] hover:text-[#111b21] hover:bg-[#e9edef]'
+                            }`}
+                            title="Gravar mensagem de áudio"
+                            aria-label="Gravar mensagem de áudio"
+                          >
+                            <Mic className="w-4 h-4" />
+                          </button>
                         )}
-                      </button>
-                    </div>
-                    <div className="flex items-center justify-between text-[10px] px-0.5">
-                      {quickMsgFeedback ? (
-                        <span className="text-[#00a884] font-medium inline-flex items-center gap-1">
-                          <Check className="w-3 h-3" />
-                          {quickMsgFeedback}
-                        </span>
-                      ) : (
-                        <span className={darkMode ? 'text-[#8696a0]' : 'text-[#667781]'}>
-                          Enter envia · Shift+Enter quebra linha
-                        </span>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => onOpenConversation(deal.conversationId!)}
-                        className="text-[#00a884] hover:underline font-medium cursor-pointer"
-                      >
-                        Abrir conversa completa
-                      </button>
-                    </div>
-                  </form>
+                      </div>
+                      <div className="flex items-center justify-between text-[10px] px-0.5">
+                        {quickMsgFeedback ? (
+                          <span className="text-[#00a884] font-medium inline-flex items-center gap-1">
+                            <Check className="w-3 h-3" />
+                            {quickMsgFeedback}
+                          </span>
+                        ) : (
+                          <span className={darkMode ? 'text-[#8696a0]' : 'text-[#667781]'}>
+                            Enter envia · Shift+Enter quebra linha
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => onOpenConversation(deal.conversationId!)}
+                          className="text-[#00a884] hover:underline font-medium cursor-pointer"
+                        >
+                          Abrir conversa completa
+                        </button>
+                      </div>
+                    </form>
+                  )
                 )}
               </div>
             </>

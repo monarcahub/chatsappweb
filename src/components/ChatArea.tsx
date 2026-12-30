@@ -59,6 +59,13 @@ import {
 } from '../utils/dateFormat';
 import { ChatMenuDropdown } from './ChatMenuDropdown';
 import { AudioPlayer } from './AudioPlayer';
+import { AudioRecorderBar } from './AudioRecorderBar';
+import { useAudioRecorder, RecordedAudio } from '../hooks/useAudioRecorder';
+import {
+  formatAudioSeconds,
+  isAudioMessageRecord,
+  uploadAudioToPrivateStorage,
+} from '../utils/audioMedia';
 import { WhatsAppFormattedText, applyWhatsAppFormatting } from '../utils/whatsappFormatter';
 import { WhatsAppFormatToolbar } from './WhatsAppFormatToolbar';
 import { TelegramIcon } from './TelegramIcon';
@@ -90,7 +97,19 @@ interface ChatAreaProps {
     contentType?: MessageContentType,
     mediaUrl?: string,
     metadata?: Record<string, any>
-  ) => void | Promise<{ ok?: boolean; blocked?: boolean; reason?: string; error?: string } | void>;
+  ) =>
+    | void
+    | Promise<
+        | {
+            ok?: boolean;
+            blocked?: boolean;
+            reason?: string;
+            error?: string;
+            status?: string;
+            messageId?: string;
+          }
+        | void
+      >;
   onToggleRightPanel: () => void;
   isRightPanelOpen: boolean;
   onBackToConversations: () => void;
@@ -373,6 +392,8 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     formattedSize: string;
     isUploading?: boolean;
   } | null>(null);
+
+  const audioRecorder = useAudioRecorder(conversation?.id || null);
 
   // Fecha menu de anexos ao clicar fora
   useEffect(() => {
@@ -746,49 +767,59 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   };
 
   const handleConfirmSendAudio = async () => {
-    if (!audioPreviewModal || audioPreviewModal.isUploading) return;
+    if (!audioPreviewModal || audioPreviewModal.isUploading || !conversation) return;
     if (isWindowExpired) {
       setAudioPreviewModal(null);
       showToast(WHATSAPP_WINDOW_EXPIRED_MESSAGE);
       return;
     }
-    const { file, previewUrl, formattedSize } = audioPreviewModal;
+
+    const accountId = conversation.accountId || conversation.contact?.accountId || '';
+    const { file } = audioPreviewModal;
     setAudioPreviewModal((prev) => (prev ? { ...prev, isUploading: true } : null));
 
-    let finalMediaUrl = previewUrl;
-    try {
-      const res = await fetch('/api/upload', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          data: previewUrl,
-          name: file.name,
-          type: file.type,
-        }),
-      });
-      if (res.ok) {
-        const json = await res.json();
-        if (json.url) {
-          finalMediaUrl = json.url;
-        }
-      }
-    } catch (err) {
-      console.warn('Upload fallback to dataUrl:', err);
-    }
-
-    const sendResult = await onSendMessage(file.name || 'Mensagem de áudio', 'audio', finalMediaUrl, {
-      fileName: file.name,
-      fileSize: formattedSize,
+    const uploadRes = await uploadAudioToPrivateStorage({
+      blob: file,
+      accountId,
+      conversationId: conversation.id,
       mimeType: file.type,
-      audioDuration: '0:15',
+      fileName: file.name,
+      durationSeconds: 0,
     });
 
-    setAudioPreviewModal(null);
-    if (sendResult && typeof sendResult === 'object' && sendResult.blocked) {
+    if (!uploadRes.ok || !uploadRes.asset) {
+      setAudioPreviewModal((prev) => (prev ? { ...prev, isUploading: false } : null));
+      showToast(uploadRes.error || 'Falha ao enviar áudio para o armazenamento seguro.');
+      return;
+    }
+
+    const asset = uploadRes.asset;
+    const sendResult = await onSendMessage(
+      asset.fileName || 'Mensagem de áudio',
+      'audio',
+      asset.temporaryUrl,
+      {
+        messageId: asset.messageId,
+        fileName: asset.fileName,
+        fileSize: audioPreviewModal.formattedSize,
+        sizeBytes: asset.sizeBytes,
+        mimeType: asset.mimeType,
+        durationSeconds: asset.durationSeconds,
+        audioDuration: asset.durationFormatted,
+        storageProvider: asset.storageProvider,
+        storageBucket: asset.storageBucket,
+        storagePath: asset.storagePath,
+      }
+    );
+
+    if (sendResult && typeof sendResult === 'object' && (sendResult.blocked || sendResult.ok === false)) {
+      setAudioPreviewModal((prev) => (prev ? { ...prev, isUploading: false } : null));
       showToast(sendResult.error || WHATSAPP_WINDOW_EXPIRED_MESSAGE);
       return;
     }
-    showToast('Áudio enviado com sucesso!');
+
+    setAudioPreviewModal(null);
+    showToast('Áudio enviado!');
   };
 
   const filteredQuickReplies = React.useMemo(() => {
@@ -979,15 +1010,74 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     }
   };
 
-  const handleSendAudioSimulated = async () => {
+  const handleStartVoiceRecording = async () => {
     if (isWindowExpired) {
       showToast(WHATSAPP_WINDOW_EXPIRED_MESSAGE);
       return;
     }
-    const sendResult = await onSendMessage('Mensagem de voz (0:06)', 'audio');
-    if (sendResult && typeof sendResult === 'object' && sendResult.blocked) {
-      showToast(sendResult.error || WHATSAPP_WINDOW_EXPIRED_MESSAGE);
+    setIsEmojiPickerOpen(false);
+    setIsAttachmentMenuOpen(false);
+    setIsSlashMenuDismissed(true);
+    await audioRecorder.startRecording();
+  };
+
+  const handleSendRecordedAudio = async (recorded: RecordedAudio) => {
+    if (!conversation) return;
+    if (isWindowExpired) {
+      audioRecorder.cancelRecording();
+      showToast(WHATSAPP_WINDOW_EXPIRED_MESSAGE);
+      return;
     }
+
+    const accountId = conversation.accountId || conversation.contact?.accountId || '';
+    audioRecorder.setUploading(true);
+    audioRecorder.setUploadError(null);
+
+    const uploadRes = await uploadAudioToPrivateStorage({
+      blob: recorded.blob,
+      accountId,
+      conversationId: conversation.id,
+      mimeType: recorded.mimeType,
+      fileName: recorded.fileName,
+      durationSeconds: recorded.durationSeconds,
+    });
+
+    if (!uploadRes.ok || !uploadRes.asset) {
+      audioRecorder.setUploadError(
+        uploadRes.error || 'Falha ao enviar áudio para o armazenamento seguro.'
+      );
+      return;
+    }
+
+    const asset = uploadRes.asset;
+    const sendResult = await onSendMessage(
+      `Mensagem de voz (${asset.durationFormatted || formatAudioSeconds(recorded.durationSeconds)})`,
+      'audio',
+      asset.temporaryUrl,
+      {
+        messageId: asset.messageId,
+        fileName: asset.fileName,
+        fileSize: recorded.sizeFormatted,
+        sizeBytes: asset.sizeBytes,
+        mimeType: asset.mimeType,
+        durationSeconds: asset.durationSeconds,
+        audioDuration: asset.durationFormatted,
+        storageProvider: asset.storageProvider,
+        storageBucket: asset.storageBucket,
+        storagePath: asset.storagePath,
+        isVoiceNote: true,
+      }
+    );
+
+    if (sendResult && typeof sendResult === 'object' && (sendResult.blocked || sendResult.ok === false)) {
+      audioRecorder.setUploadError(
+        sendResult.error || 'Não foi possível enviar o áudio pelo canal.'
+      );
+      return;
+    }
+
+    audioRecorder.cancelRecording();
+    showToast('Áudio enviado!');
   };
 
   // Filter messages for in-chat search
@@ -2286,9 +2376,12 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                   const matchedMediaUrl = mediaLinkMatch ? mediaLinkMatch[0].replace(/[.,;:)\]>]+$/, '') : null;
                   const effectiveMediaUrl = (mediaUrl || matchedMediaUrl || '').trim();
 
-                  const isAudio =
-                    msg.contentType === 'audio' ||
-                    Boolean(effectiveMediaUrl && /\.(ogg|opus|mp3|wav|m4a|aac)(\?[^\s]*)?$/i.test(effectiveMediaUrl));
+                  const isAudio = isAudioMessageRecord({
+                    contentType: msg.contentType,
+                    mediaUrl: effectiveMediaUrl,
+                    content: rawContent,
+                    metadata: msg.metadata,
+                  });
 
                   const isSticker =
                     !isAudio &&
@@ -2347,11 +2440,25 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                       <div className="flex flex-col gap-1 w-full max-w-full">
                         <AudioPlayer
                           src={effectiveMediaUrl}
-                          duration={msg.mediaDuration || '0:06'}
+                          duration={
+                            msg.mediaDuration ||
+                            msg.metadata?.audioDuration ||
+                            msg.metadata?.durationFormatted ||
+                            ''
+                          }
                           senderType={msg.senderType}
                           isMe={isRightSide}
                           darkMode={darkMode}
                           messageId={msg.id}
+                          storageProvider={
+                            msg.metadata?.storageProvider || msg.metadata?.storage_provider || null
+                          }
+                          storageBucket={
+                            msg.metadata?.storageBucket || msg.metadata?.storage_bucket || null
+                          }
+                          storagePath={
+                            msg.metadata?.storagePath || msg.metadata?.storage_path || null
+                          }
                         />
 
                         {/* Opção para transcrever mensagem de áudio (fontes pequenas) */}
@@ -2734,6 +2841,17 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
               : undefined
           }
         />
+        {audioRecorder.isActive ? (
+          <div className="w-full">
+            <AudioRecorderBar
+              recorder={audioRecorder}
+              darkMode={darkMode}
+              disabled={isWindowExpired}
+              onSend={handleSendRecordedAudio}
+            />
+          </div>
+        ) : (
+        <>
         <div className="flex items-center gap-1 text-[#8696a0] pb-1 relative">
           <button
             ref={emojiButtonRef}
@@ -2838,7 +2956,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
           <input
             ref={audioInputRef}
             type="file"
-            accept="audio/*,.mp3,.wav,.ogg,.opus,.m4a,.aac"
+            accept="audio/*,.mp3,.wav,.ogg,.opus,.m4a,.aac,.webm"
             className="hidden"
             disabled={isWindowExpired}
             onChange={handleAudioFileChange}
@@ -3058,17 +3176,21 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
           ) : (
             <button
               id="btn-send-voice-note"
-              onClick={handleSendAudioSimulated}
+              type="button"
+              onClick={() => void handleStartVoiceRecording()}
               disabled={isWindowExpired}
               className={`p-2 rounded-full transition-colors cursor-pointer ${
                 darkMode ? 'hover:bg-[#374248] text-[#aebac1]' : 'hover:bg-[#e9edef] text-[#54656f]'
               }`}
-              title="Gravar áudio (PTT) simulado"
+              title="Gravar mensagem de áudio"
+              aria-label="Gravar mensagem de áudio"
             >
               <Mic className="w-5 h-5" />
             </button>
           )}
         </div>
+        </>
+        )}
         </div>
       </div>
 

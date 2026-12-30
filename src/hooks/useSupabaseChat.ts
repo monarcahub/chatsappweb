@@ -37,6 +37,12 @@ import {
   isMetaApprovedTemplateSend,
   parseMetaTimestampMs,
 } from '../utils/whatsappWindow';
+import {
+  extractMediaStorageRef,
+  isTemporarySignedStorageUrl,
+  stripTemporaryMediaUrlMetadata,
+} from '../services/mediaStorage';
+import { evaluateOutgoingWebhookResponse } from '../utils/outgoingWebhook';
 
 const ARCHIVED_STORAGE_KEY = 'chatsapp_archived_conv_ids';
 const TAGS_STORAGE_KEY = 'chatsapp_custom_tags_v1';
@@ -3164,11 +3170,16 @@ export function useSupabaseChat(
       const nowIso = now.toISOString();
       const timeStr = formatSaoPauloTime(now);
 
-      // Gera UUID válido para Postgres
+      // Reaproveita UUID gerado no upload de mídia (ex: caminho do Storage privado) ou gera novo UUID válido
+      const candidateMsgId =
+        typeof customMetadata?.messageId === 'string' && UUID_REGEX.test(customMetadata.messageId)
+          ? customMetadata.messageId
+          : '';
       const messageUuid =
-        typeof crypto !== 'undefined' && crypto.randomUUID
+        candidateMsgId ||
+        (typeof crypto !== 'undefined' && crypto.randomUUID
           ? crypto.randomUUID()
-          : '00000000-0000-4000-8000-' + Date.now().toString(16).padStart(12, '0');
+          : '00000000-0000-4000-8000-' + Date.now().toString(16).padStart(12, '0'));
 
       const currentConv = conversationsRef.current.find((c) => c.id === convId);
       const cachedConvMeta = resolvedConvAccountRef.current.get(convId);
@@ -3314,7 +3325,48 @@ export function useSupabaseChat(
 
       // Nome do operador/atendente: puxa do perfil exibido ao clicar no avatar
       const senderName = currentUser?.name || currentUser?.commercialName || 'Atendente Humano';
-      const resolvedMediaUrl = mediaUrl || (msgType === 'image' || msgType === 'audio' || msgType === 'document' ? (msgContent.startsWith('http') || msgContent.startsWith('data:') || msgContent.startsWith('blob:') || msgContent.startsWith('/uploads/') ? msgContent : undefined) : undefined);
+      const resolvedMediaUrl =
+        mediaUrl ||
+        (msgType === 'image' || msgType === 'audio' || msgType === 'document'
+          ? msgContent.startsWith('http') ||
+            msgContent.startsWith('blob:') ||
+            msgContent.startsWith('/uploads/')
+            ? msgContent
+            : undefined
+          : undefined);
+
+      // Nunca envia Base64 inline em áudio para o webhook / banco
+      if (msgType === 'audio' && resolvedMediaUrl && resolvedMediaUrl.startsWith('data:')) {
+        return {
+          ok: false,
+          error: 'Envio de áudio em Base64 não é permitido. Utilize o armazenamento privado seguro.',
+        };
+      }
+
+      const audioDurationLabel =
+        typeof customMetadata?.audioDuration === 'string'
+          ? customMetadata.audioDuration
+          : typeof customMetadata?.durationFormatted === 'string'
+          ? customMetadata.durationFormatted
+          : undefined;
+
+      // Extrai referência persistente do objeto (provider + bucket + path) sem gravar URL assinada temporária
+      const storageRef = extractMediaStorageRef(customMetadata);
+      const isTemporaryMediaUrl = isTemporarySignedStorageUrl(resolvedMediaUrl);
+      const persistentMediaUrl =
+        storageRef || isTemporaryMediaUrl ? undefined : resolvedMediaUrl;
+
+      const cleanedCustomMeta = stripTemporaryMediaUrlMetadata(customMetadata);
+      const persistentStorageMeta = storageRef
+        ? {
+            storage_provider: storageRef.provider,
+            storage_bucket: storageRef.bucket,
+            storage_path: storageRef.path,
+            storageProvider: storageRef.provider,
+            storageBucket: storageRef.bucket,
+            storagePath: storageRef.path,
+          }
+        : {};
 
       const newMsg: Message = {
         id: messageUuid,
@@ -3324,14 +3376,16 @@ export function useSupabaseChat(
         senderName: currentUser?.name ? `${currentUser.name} (Atendente)` : 'Você (Atendente)',
         contentType: msgType,
         content: msgContent,
-        mediaUrl: resolvedMediaUrl,
+        mediaUrl: persistentMediaUrl,
+        mediaDuration: audioDurationLabel,
         createdAt: nowIso,
         timestamp: timeStr,
-        status: 'sent',
+        status: 'pending',
         metadata: {
           webhookUrl: OUTGOING_WEBHOOK_URL,
-          ...(resolvedMediaUrl ? { mediaUrl: resolvedMediaUrl } : {}),
-          ...(customMetadata || {}),
+          ...(persistentMediaUrl ? { mediaUrl: persistentMediaUrl } : {}),
+          ...cleanedCustomMeta,
+          ...persistentStorageMeta,
         },
       };
 
@@ -3436,7 +3490,7 @@ export function useSupabaseChat(
                 text: msgContent,
                 timestamp: timeStr,
                 senderType: 'agent',
-                status: 'sent',
+                status: 'pending',
                 contentType: msgType,
               },
               updatedAt: nowIso,
@@ -3449,9 +3503,38 @@ export function useSupabaseChat(
       // Reproduz som suave de envio
       playOutgoingNotificationSound();
 
-      // 3. Disparo ao Webhook Oficial de Saída configurado no n8n (com captura do wamid via responseNode)
+      // 3. Disparo ao Webhook Oficial de Saída configurado no n8n (registra wamid sem marcar delivered antecipadamente)
       let resolvedWamid = '';
+      let webhookAccepted = false;
+      let webhookError = '';
+      const webhookMediaUrl =
+        resolvedMediaUrl && !resolvedMediaUrl.startsWith('data:') && !resolvedMediaUrl.startsWith('blob:')
+          ? resolvedMediaUrl
+          : null;
+
       try {
+        const audioPayloadMeta =
+          msgType === 'audio'
+            ? {
+                mime_type: customMetadata?.mimeType || customMetadata?.mime_type || null,
+                file_name: customMetadata?.fileName || customMetadata?.file_name || null,
+                file_size_bytes:
+                  typeof customMetadata?.sizeBytes === 'number'
+                    ? customMetadata.sizeBytes
+                    : typeof customMetadata?.fileSizeBytes === 'number'
+                    ? customMetadata.fileSizeBytes
+                    : null,
+                duration_seconds:
+                  typeof customMetadata?.durationSeconds === 'number'
+                    ? customMetadata.durationSeconds
+                    : null,
+                audio_duration: audioDurationLabel || null,
+                storage_provider: storageRef?.provider || null,
+                storage_bucket: storageRef?.bucket || null,
+                storage_path: storageRef?.path || null,
+              }
+            : {};
+
         const payload = {
           webhookUrl: OUTGOING_WEBHOOK_URL,
           conversation_id: convId,
@@ -3460,82 +3543,90 @@ export function useSupabaseChat(
           contact_name: contactName,
           contact_phone: contactPhone,
           content: msgContent,
-          media_url: resolvedMediaUrl || null,
+          media_url: webhookMediaUrl,
           message: [
             {
               content: msgContent,
               content_type: msgType,
-              media_url: resolvedMediaUrl || null,
+              media_url: webhookMediaUrl,
+              ...audioPayloadMeta,
             },
           ],
           content_type: msgType,
           sender_type: 'agent',
           sender_name: senderName,
+          agent_id: currentUser?.id || null,
           account_id: resolvedAccountId,
           message_id: messageUuid,
           timestamp: nowIso,
+          ...audioPayloadMeta,
         };
 
-        let webhookData: any = null;
         try {
           const direct = await fetch(OUTGOING_WEBHOOK_URL, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload),
           });
-          if (direct.ok) {
-            webhookData = await direct.json().catch(() => ({}));
-          }
-        } catch (whErr) {
+          const webhookData = await direct.json().catch(() => null);
+          const evaluation = evaluateOutgoingWebhookResponse({
+            httpOk: direct.ok,
+            httpStatus: direct.status,
+            body: webhookData,
+          });
+          webhookAccepted = evaluation.accepted;
+          resolvedWamid = evaluation.wamid;
+          webhookError = evaluation.error;
+        } catch (whErr: any) {
+          webhookError = whErr?.message || 'Falha de conexão com o webhook de saída.';
           console.warn('[Webhook] Aviso ao enviar webhook de saída:', whErr);
         }
-
-        if (webhookData) {
-          if (webhookData.wamid) {
-            resolvedWamid = webhookData.wamid;
-          } else if (typeof webhookData.id === 'string' && webhookData.id.startsWith('wamid')) {
-            resolvedWamid = webhookData.id;
-          } else if (webhookData.messages?.[0]?.id) {
-            resolvedWamid = webhookData.messages[0].id;
-          } else if (webhookData.data?.wamid) {
-            resolvedWamid = webhookData.data.wamid;
-          } else if (webhookData.data?.id) {
-            resolvedWamid = String(webhookData.data.id);
-          } else if (webhookData.meta_message_id) {
-            resolvedWamid = webhookData.meta_message_id;
-          }
-
-          if (resolvedWamid && myEpoch === accountEpochRef.current) {
-            // Atualiza status e wamid da mensagem
-            setMessages((prev) => {
-              const list = prev[convId] || [];
-              return {
-                ...prev,
-                [convId]: list.map((m) =>
-                  m.id === messageUuid
-                    ? {
-                        ...m,
-                        status: 'delivered',
-                        metadata: {
-                          ...m.metadata,
-                          wamid: resolvedWamid,
-                          metaMessageId: resolvedWamid,
-                          webhookDelivered: true,
-                        },
-                      }
-                    : m
-                ),
-              };
-            });
-          }
-        }
-      } catch (err) {
+      } catch (err: any) {
+        webhookError = err?.message || 'Erro ao enviar ao webhook de saída.';
         console.warn('Aviso: envio ao webhook n8n retornou erro:', err);
       }
 
+      // Retorno de wamid apenas confirma aceitação (sent); delivered e read chegam via eventos oficiais
+      const finalStatus: Message['status'] = webhookAccepted ? 'sent' : 'failed';
+
+      if (myEpoch === accountEpochRef.current) {
+        setMessages((prev) => {
+          const list = prev[convId] || [];
+          return {
+            ...prev,
+            [convId]: list.map((m) =>
+              m.id === messageUuid
+                ? {
+                    ...m,
+                    status: finalStatus,
+                    metadata: {
+                      ...m.metadata,
+                      ...(resolvedWamid
+                        ? { wamid: resolvedWamid, metaMessageId: resolvedWamid }
+                        : {}),
+                      webhookDelivered: webhookAccepted,
+                      ...(webhookError ? { sendError: webhookError } : {}),
+                    },
+                  }
+                : m
+            ),
+          };
+        });
+        setConversations((prev) =>
+          prev.map((c) =>
+            c.id === convId && c.lastMessage?.senderType === 'agent'
+              ? { ...c, lastMessage: { ...c.lastMessage, status: finalStatus } }
+              : c
+          )
+        );
+      }
+
       // 4. Persistência no Supabase na tabela 'messages' com UUID válido
+      //    Sem gravar URLs assinadas temporárias como referência definitiva do arquivo
+      let dbPersistError: string | null = null;
       if (isSupabaseConfigured) {
         try {
+          const persistedDbMediaUrl = persistentMediaUrl || null;
           const insertPayload: any = {
             id: messageUuid,
             account_id: resolvedAccountId,
@@ -3543,21 +3634,26 @@ export function useSupabaseChat(
             sender_type: 'agent',
             sender_name: senderName,
             content: msgContent,
-            media_url: resolvedMediaUrl || null,
+            media_url: persistedDbMediaUrl,
             content_type: msgType,
             created_at: nowIso,
-            status: resolvedWamid ? 'delivered' : 'sent',
+            status: finalStatus,
             metadata: {
               wamid: resolvedWamid || null,
               metaMessageId: resolvedWamid || null,
               outgoingWebhook: OUTGOING_WEBHOOK_URL,
-              ...(resolvedMediaUrl ? { mediaUrl: resolvedMediaUrl } : {}),
-              ...(customMetadata || {}),
+              agent_id: currentUser?.id || null,
+              webhookDelivered: webhookAccepted,
+              ...(webhookError ? { sendError: webhookError } : {}),
+              ...(persistedDbMediaUrl ? { mediaUrl: persistedDbMediaUrl } : {}),
+              ...cleanedCustomMeta,
+              ...persistentStorageMeta,
             },
           };
 
           const { error: insertErr } = await supabase.from('messages').insert(insertPayload);
           if (insertErr) {
+            dbPersistError = insertErr.message || 'Erro ao persistir mensagem no banco.';
             console.warn('Erro ao inserir mensagem no Supabase:', insertErr.message);
           }
 
@@ -3572,11 +3668,29 @@ export function useSupabaseChat(
             })
             .eq('id', convId)
             .eq('account_id', resolvedAccountId);
-        } catch (err) {
+        } catch (err: any) {
+          dbPersistError = err?.message || 'Erro ao gravar mensagem no Supabase.';
           console.error('Erro ao gravar mensagem no Supabase:', err);
         }
       }
-      return { ok: true };
+
+      if (finalStatus === 'failed') {
+        return {
+          ok: false,
+          status: 'failed',
+          messageId: messageUuid,
+          error: webhookError || 'Não foi possível enviar a mensagem pelo canal.',
+        };
+      }
+      if (dbPersistError) {
+        return {
+          ok: false,
+          status: finalStatus,
+          messageId: messageUuid,
+          error: dbPersistError,
+        };
+      }
+      return { ok: true, status: finalStatus, messageId: messageUuid };
     },
     [
       currentAccountId,
