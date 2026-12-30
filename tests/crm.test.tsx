@@ -965,8 +965,17 @@ test('CRMDealDetailDrawer exibe preview da conversa acima de Anotações comerci
 
   const previewIdx = openHtml.indexOf('id="crm-deal-conversation-preview"');
   const notesIdx = openHtml.indexOf('Anotações comerciais');
+  const historyIdx = openHtml.indexOf('id="crm-deal-history-trigger"');
   assert.ok(previewIdx > 0, 'preview da conversa deve estar renderizado');
   assert.ok(notesIdx > previewIdx, 'preview da conversa deve ficar acima de Anotações comerciais');
+  assert.ok(historyIdx > notesIdx, 'Histórico de movimentações deve ficar abaixo de Anotações comerciais');
+  assert.match(openHtml, /id="crm-deal-conversation-preview"[^>]*flex-1/);
+  assert.match(openHtml, /id="crm-deal-details-toggle"[^>]*aria-expanded="false"/);
+  assert.doesNotMatch(openHtml, /id="crm-deal-details-form"/);
+  assert.match(openHtml, /id="crm-deal-notes-toggle"[^>]*aria-expanded="false"/);
+  assert.match(openHtml, /id="crm-deal-notes-plus-btn"/);
+  assert.doesNotMatch(openHtml, /id="crm-deal-notes-panel"/);
+  assert.doesNotMatch(openHtml, /id="crm-deal-history-modal"/);
   assert.match(openHtml, /Qual o prazo de instalação\?/);
   assert.match(openHtml, /Instalamos em até 48h úteis\./);
   assert.match(openHtml, /id="crm-deal-window-badge"/);

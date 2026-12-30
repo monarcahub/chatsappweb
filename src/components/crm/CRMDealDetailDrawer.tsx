@@ -16,6 +16,13 @@ import {
   Minimize2,
   Clock,
   Lock,
+  Plus,
+  Minus,
+  ChevronDown,
+  ChevronRight,
+  ChevronUp,
+  ArrowRight,
+  SlidersHorizontal,
 } from 'lucide-react';
 import {
   CRMActivity,
@@ -136,6 +143,11 @@ export const CRMDealDetailDrawer: React.FC<CRMDealDetailDrawerProps> = ({
   const [saveFeedback, setSaveFeedback] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  // Collapsible layout state — prioritize conversation space by default
+  const [isDetailsExpanded, setIsDetailsExpanded] = useState(false);
+  const [isNotesExpanded, setIsNotesExpanded] = useState(false);
+  const [isHistoryModalOpen, setIsHistoryModalOpen] = useState(false);
+
   // Conversation preview & quick message state
   const [isLoadingChat, setIsLoadingChat] = useState(false);
   const [isChatExpanded, setIsChatExpanded] = useState(false);
@@ -144,6 +156,7 @@ export const CRMDealDetailDrawer: React.FC<CRMDealDetailDrawerProps> = ({
   const [quickMsgError, setQuickMsgError] = useState<string | null>(null);
   const [quickMsgFeedback, setQuickMsgFeedback] = useState<string | null>(null);
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  const noteInputRef = useRef<HTMLTextAreaElement | null>(null);
 
   useEffect(() => {
     if (!deal) return;
@@ -174,12 +187,35 @@ export const CRMDealDetailDrawer: React.FC<CRMDealDetailDrawerProps> = ({
     };
   }, [deal?.id, deal?.stageId, deal?.status]);
 
-  // Reset quick message draft when switching deals
+  // Reset UI drafts and collapsed panels when switching deals
   useEffect(() => {
     setQuickMsgInput('');
     setQuickMsgError(null);
     setQuickMsgFeedback(null);
+    setIsDetailsExpanded(false);
+    setIsNotesExpanded(false);
+    setIsHistoryModalOpen(false);
   }, [deal?.id]);
+
+  // Close history modal on Escape key without dismissing the drawer
+  useEffect(() => {
+    if (!isHistoryModalOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setIsHistoryModalOpen(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isHistoryModalOpen]);
+
+  // Focus note input when user expands Anotações comerciais
+  useEffect(() => {
+    if (isNotesExpanded && noteInputRef.current) {
+      noteInputRef.current.focus();
+    }
+  }, [isNotesExpanded]);
 
   // Load conversation preview messages & 24h window when drawer opens for a linked conversation
   useEffect(() => {
@@ -216,14 +252,26 @@ export const CRMDealDetailDrawer: React.FC<CRMDealDetailDrawerProps> = ({
 
   const visibleMessages = useMemo(() => {
     const filtered = conversationMessages.filter((m) => m.senderType !== 'system');
-    return filtered.slice(-40);
+    return filtered.slice(-60);
   }, [conversationMessages]);
+
+  // Chronological order (oldest -> newest) for the Movement History modal
+  const chronologicalHistory = useMemo(() => {
+    return [...history].sort((a, b) => {
+      const tA = a.createdAt ? Date.parse(a.createdAt) : 0;
+      const tB = b.createdAt ? Date.parse(b.createdAt) : 0;
+      const safeA = Number.isFinite(tA) ? tA : 0;
+      const safeB = Number.isFinite(tB) ? tB : 0;
+      if (safeA !== safeB) return safeA - safeB;
+      return (a.id || '').localeCompare(b.id || '');
+    });
+  }, [history]);
 
   // Auto-scroll preview to latest message
   useEffect(() => {
     if (!chatScrollRef.current) return;
     chatScrollRef.current.scrollTop = chatScrollRef.current.scrollHeight;
-  }, [deal?.conversationId, visibleMessages.length, isChatExpanded]);
+  }, [deal?.conversationId, visibleMessages.length, isChatExpanded, isDetailsExpanded, isNotesExpanded]);
 
   const effectiveNowMs =
     currentTimeMs ?? Date.now() + (windowSnapshot?.serverNowOffsetMs ?? 0);
@@ -390,38 +438,64 @@ export const CRMDealDetailDrawer: React.FC<CRMDealDetailDrawerProps> = ({
       ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
       : 'bg-emerald-50 text-emerald-700 border-emerald-200';
 
+  const contactMetaParts = [
+    deal.contact?.phone || null,
+    deal.contact?.instagramUsername
+      ? `@${deal.contact.instagramUsername.replace('@', '')}`
+      : null,
+    deal.channelName || null,
+  ].filter(Boolean) as string[];
+
+  const latestHistoryItem =
+    chronologicalHistory.length > 0
+      ? chronologicalHistory[chronologicalHistory.length - 1]
+      : null;
+
   let lastDayKey = '';
 
   return (
     <div className="fixed inset-0 z-[60] flex justify-end bg-black/55 backdrop-blur-[1px]">
       <div className="flex-1" onClick={onClose} />
       <aside
-        className={`w-full sm:w-[460px] h-full flex flex-col border-l shadow-2xl ${
+        className={`w-full ${
+          isChatExpanded ? 'sm:w-[620px]' : 'sm:w-[480px]'
+        } h-full flex flex-col overflow-hidden border-l shadow-2xl transition-[width] duration-200 ${
           darkMode
             ? 'bg-[#111b21] border-[#222e35] text-[#e9edef]'
             : 'bg-white border-[#e9edef] text-[#111b21]'
         }`}
       >
-        {/* Header */}
-        <div
-          className={`px-5 py-3.5 border-b flex items-center justify-between gap-3 shrink-0 ${
+        {/* Compact Header */}
+        <header
+          className={`px-4 py-2.5 border-b flex items-center justify-between gap-2.5 shrink-0 ${
             darkMode ? 'bg-[#202c33] border-[#222e35]' : 'bg-[#f0f2f5] border-[#e9edef]'
           }`}
         >
           <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 min-w-0">
               <span
-                className={`px-2 py-0.5 rounded-md text-[10px] font-semibold border ${statusBadgeClass}`}
+                className={`px-2 py-0.5 rounded-md text-[10px] font-semibold border shrink-0 ${statusBadgeClass}`}
               >
                 {getDealStatusLabel(deal.status)}
               </span>
               {currentStage && (
-                <span className={`text-[11px] truncate ${darkMode ? 'text-[#8696a0]' : 'text-[#54656f]'}`}>
-                  {currentStage.name}
+                <span
+                  className={`inline-flex items-center gap-1.5 text-[11px] truncate ${
+                    darkMode ? 'text-[#aebac1]' : 'text-[#54656f]'
+                  }`}
+                >
+                  <span
+                    className="w-2 h-2 rounded-full shrink-0"
+                    style={{ backgroundColor: currentStage.color || '#00a884' }}
+                  />
+                  <span className="truncate">{currentStage.name}</span>
                 </span>
               )}
+              <span className="text-[11px] font-bold text-[#00a884] tabular-nums shrink-0 ml-auto hidden sm:inline">
+                {formatBRL(deal.dealValue)}
+              </span>
             </div>
-            <h2 className="font-semibold text-sm truncate mt-1" title={deal.title}>
+            <h2 className="font-semibold text-[13px] truncate mt-0.5" title={deal.title}>
               {deal.title}
             </h2>
           </div>
@@ -431,10 +505,10 @@ export const CRMDealDetailDrawer: React.FC<CRMDealDetailDrawerProps> = ({
               <button
                 type="button"
                 onClick={() => onOpenConversation(deal.conversationId!)}
-                className="px-3 py-1.5 rounded-lg bg-[#00a884] hover:bg-[#02906f] text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                className="px-2.5 py-1.5 rounded-lg bg-[#00a884] hover:bg-[#02906f] text-white text-[11px] font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
               >
                 <MessageSquare className="w-3.5 h-3.5" />
-                <span>Abrir conversa</span>
+                <span className="hidden xs:inline sm:inline">Abrir conversa</span>
               </button>
             )}
             <button
@@ -444,220 +518,274 @@ export const CRMDealDetailDrawer: React.FC<CRMDealDetailDrawerProps> = ({
                 darkMode ? 'hover:bg-[#374248] text-[#aebac1]' : 'hover:bg-[#e2e6ea] text-[#54656f]'
               }`}
               title="Fechar painel"
+              aria-label="Fechar painel"
             >
-              <X className="w-5 h-5" />
+              <X className="w-4.5 h-4.5" />
             </button>
           </div>
-        </div>
+        </header>
 
-        {/* Scrollable Content */}
-        <div className="flex-1 overflow-y-auto p-5 space-y-5">
-          {errorMsg && (
-            <div
-              className={`p-3 rounded-xl border text-xs flex items-center gap-2 ${
-                darkMode
-                  ? 'bg-rose-950/35 border-rose-500/40 text-rose-200'
-                  : 'bg-rose-50 border-rose-200 text-rose-800'
-              }`}
-            >
-              <AlertCircle className="w-4 h-4 shrink-0 text-rose-500" />
-              <span>{errorMsg}</span>
-            </div>
-          )}
-
-          {/* Contact Summary */}
-          <section
-            className={`p-3.5 rounded-xl border ${
-              darkMode ? 'bg-[#202c33] border-[#2a3942]' : 'bg-[#f8fafb] border-[#e9edef]'
+        {/* Compact Error Feedback */}
+        {errorMsg && (
+          <div
+            className={`mx-3 mt-2 px-3 py-2 rounded-lg border text-xs flex items-center gap-2 shrink-0 ${
+              darkMode
+                ? 'bg-rose-950/35 border-rose-500/40 text-rose-200'
+                : 'bg-rose-50 border-rose-200 text-rose-800'
             }`}
           >
-            <div className="flex items-center gap-3">
-              <UserAvatar
-                name={deal.contact?.name || 'Cliente'}
-                avatarUrl={deal.contact?.avatarUrl}
-                size="md"
-              />
-              <div className="min-w-0 flex-1">
-                <p className="font-semibold text-sm truncate">
+            <AlertCircle className="w-4 h-4 shrink-0 text-rose-500" />
+            <span className="flex-1 min-w-0">{errorMsg}</span>
+            <button
+              type="button"
+              onClick={() => setErrorMsg(null)}
+              className="opacity-70 hover:opacity-100 cursor-pointer"
+              aria-label="Fechar aviso"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        {/* Compact Contact Summary & Collapsible Opportunity Details */}
+        <section
+          className={`px-3.5 py-2 border-b shrink-0 ${
+            darkMode ? 'bg-[#182229] border-[#222e35]' : 'bg-[#f8fafb] border-[#e9edef]'
+          }`}
+        >
+          <div className="flex items-center gap-2.5">
+            <UserAvatar
+              name={deal.contact?.name || 'Cliente'}
+              avatarUrl={deal.contact?.avatarUrl}
+              size="sm"
+            />
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center justify-between gap-2">
+                <p className="font-semibold text-[12.5px] truncate">
                   {deal.contact?.name || 'Contato vinculado'}
                 </p>
-                <div
-                  className={`flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] mt-1 ${
-                    darkMode ? 'text-[#8696a0]' : 'text-[#54656f]'
-                  }`}
-                >
-                  {deal.contact?.phone && (
-                    <span className="inline-flex items-center gap-1">
-                      <Phone className="w-3 h-3" />
-                      {deal.contact.phone}
-                    </span>
-                  )}
-                  {deal.contact?.instagramUsername && (
-                    <span className="inline-flex items-center gap-1">
-                      <Instagram className="w-3 h-3" />@{deal.contact.instagramUsername.replace('@', '')}
-                    </span>
-                  )}
-                  {deal.contact?.email && (
-                    <span className="inline-flex items-center gap-1 truncate">
-                      <Mail className="w-3 h-3" />
-                      {deal.contact.email}
-                    </span>
-                  )}
-                </div>
+                <span className="text-[11px] font-bold text-[#00a884] tabular-nums shrink-0 sm:hidden">
+                  {formatBRL(deal.dealValue)}
+                </span>
               </div>
-            </div>
-            {deal.channelName && (
               <div
-                className={`mt-2.5 pt-2 border-t text-[11px] flex items-center justify-between ${
-                  darkMode ? 'border-[#2a3942] text-[#aebac1]' : 'border-[#e9edef] text-[#54656f]'
+                className={`flex items-center gap-x-2 text-[10.5px] truncate ${
+                  darkMode ? 'text-[#8696a0]' : 'text-[#54656f]'
                 }`}
+                title={contactMetaParts.join(' · ')}
               >
-                <span>Canal de origem</span>
-                <span className="font-medium">{deal.channelName}</span>
-              </div>
-            )}
-          </section>
-
-          {/* Commercial Details Form */}
-          <form
-            onSubmit={handleSaveDetails}
-            className={`p-4 rounded-xl border space-y-3.5 ${
-              darkMode ? 'bg-[#202c33] border-[#2a3942]' : 'bg-white border-[#e9edef]'
-            }`}
-          >
-            <div className="flex items-center justify-between">
-              <h3 className="text-xs font-semibold uppercase tracking-wider text-[#00a884]">
-                Dados da oportunidade
-              </h3>
-              <span className="text-xs font-bold tabular-nums">{formatBRL(deal.dealValue)}</span>
-            </div>
-
-            <div>
-              <label className={labelClass}>Título</label>
-              <input
-                type="text"
-                value={title}
-                onChange={(e) => setTitle(e.target.value)}
-                className={inputClass}
-                required
-              />
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <label className={labelClass}>Valor comercial (R$)</label>
-                <input
-                  type="number"
-                  step="0.01"
-                  min="0"
-                  value={dealValueInput}
-                  onChange={(e) => setDealValueInput(e.target.value)}
-                  className={`${inputClass} tabular-nums`}
-                />
-              </div>
-
-              <div>
-                <label className={labelClass}>Etapa do funil</label>
-                <select
-                  value={deal.stageId}
-                  disabled={isMoving}
-                  onChange={(e) => {
-                    const nextStage = stages.find((s) => s.id === e.target.value);
-                    if (nextStage && nextStage.id !== deal.stageId) {
-                      onRequestStageMove(deal, nextStage);
-                    }
-                  }}
-                  className={inputClass}
-                >
-                  {stages.map((st) => (
-                    <option key={st.id} value={st.id}>
-                      {st.name}
-                    </option>
-                  ))}
-                </select>
+                {deal.contact?.phone && (
+                  <span className="inline-flex items-center gap-0.5 shrink-0">
+                    <Phone className="w-2.5 h-2.5" />
+                    {deal.contact.phone}
+                  </span>
+                )}
+                {!deal.contact?.phone && deal.contact?.instagramUsername && (
+                  <span className="inline-flex items-center gap-0.5 shrink-0">
+                    <Instagram className="w-2.5 h-2.5" />@
+                    {deal.contact.instagramUsername.replace('@', '')}
+                  </span>
+                )}
+                {!deal.contact?.phone &&
+                  !deal.contact?.instagramUsername &&
+                  deal.contact?.email && (
+                    <span className="inline-flex items-center gap-0.5 truncate">
+                      <Mail className="w-2.5 h-2.5 shrink-0" />
+                      <span className="truncate">{deal.contact.email}</span>
+                    </span>
+                  )}
+                {deal.channelName && (
+                  <span className="truncate opacity-90">· {deal.channelName}</span>
+                )}
               </div>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <label className={labelClass}>Responsável</label>
-                <select
-                  value={assignedAgentId}
-                  onChange={(e) => setAssignedAgentId(e.target.value)}
-                  className={inputClass}
-                >
-                  <option value="">Sem responsável</option>
-                  {accountAgents.map((ag) => (
-                    <option key={ag.id} value={ag.userId || ag.id}>
-                      {ag.name}
-                    </option>
-                  ))}
-                </select>
+            <button
+              id="crm-deal-details-toggle"
+              type="button"
+              onClick={() => setIsDetailsExpanded((v) => !v)}
+              aria-expanded={isDetailsExpanded}
+              aria-controls="crm-deal-details-form"
+              className={`px-2 py-1.5 rounded-lg border text-[11px] font-medium inline-flex items-center gap-1 shrink-0 transition-colors cursor-pointer ${
+                isDetailsExpanded
+                  ? darkMode
+                    ? 'bg-[#00a884]/15 border-[#00a884]/40 text-[#00a884]'
+                    : 'bg-teal-50 border-teal-200 text-teal-700'
+                  : darkMode
+                  ? 'bg-[#202c33] border-[#2a3942] text-[#aebac1] hover:text-[#e9edef]'
+                  : 'bg-white border-[#d1d7db] text-[#54656f] hover:text-[#111b21]'
+              }`}
+              title="Ver ou editar dados da oportunidade"
+            >
+              <SlidersHorizontal className="w-3 h-3" />
+              <span>Dados</span>
+              {isDetailsExpanded ? (
+                <ChevronUp className="w-3 h-3" />
+              ) : (
+                <ChevronDown className="w-3 h-3" />
+              )}
+            </button>
+          </div>
+
+          {/* Expanded Opportunity Edit Form */}
+          {isDetailsExpanded && (
+            <form
+              id="crm-deal-details-form"
+              onSubmit={handleSaveDetails}
+              className={`mt-2.5 pt-2.5 border-t space-y-2.5 max-h-[38vh] overflow-y-auto pr-0.5 ${
+                darkMode ? 'border-[#2a3942]' : 'border-[#e9edef]'
+              }`}
+            >
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10.5px]">
+                {deal.contact?.instagramUsername && (
+                  <span className={`inline-flex items-center gap-1 ${darkMode ? 'text-[#8696a0]' : 'text-[#54656f]'}`}>
+                    <Instagram className="w-3 h-3" />@
+                    {deal.contact.instagramUsername.replace('@', '')}
+                  </span>
+                )}
+                {deal.contact?.email && (
+                  <span className={`inline-flex items-center gap-1 truncate ${darkMode ? 'text-[#8696a0]' : 'text-[#54656f]'}`}>
+                    <Mail className="w-3 h-3 shrink-0" />
+                    <span className="truncate">{deal.contact.email}</span>
+                  </span>
+                )}
               </div>
 
               <div>
-                <label className={labelClass}>Previsão de fechamento</label>
-                <input
-                  type="date"
-                  value={expectedCloseDate}
-                  onChange={(e) => setExpectedCloseDate(e.target.value)}
-                  className={inputClass}
-                />
-              </div>
-            </div>
-
-            {deal.status === 'lost' && (
-              <div>
-                <label className={labelClass}>Motivo da perda</label>
+                <label className={labelClass}>Título</label>
                 <input
                   type="text"
-                  value={lossReason}
-                  onChange={(e) => setLossReason(e.target.value)}
-                  placeholder="Informe o motivo da perda..."
+                  value={title}
+                  onChange={(e) => setTitle(e.target.value)}
                   className={inputClass}
+                  required
                 />
               </div>
-            )}
 
-            <div className="flex items-center justify-between pt-1">
-              {saveFeedback ? (
-                <span className="text-xs text-[#00a884] font-medium inline-flex items-center gap-1">
-                  <Check className="w-3.5 h-3.5" />
-                  {saveFeedback}
-                </span>
-              ) : (
-                <span />
-              )}
-              <button
-                type="submit"
-                disabled={isSavingDeal}
-                className="px-3.5 py-1.5 rounded-lg bg-[#00a884] hover:bg-[#02906f] text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60"
-              >
-                {isSavingDeal ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                ) : (
-                  <Save className="w-3.5 h-3.5" />
-                )}
-                <span>Salvar alterações</span>
-              </button>
-            </div>
-          </form>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label className={labelClass}>Valor comercial (R$)</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    value={dealValueInput}
+                    onChange={(e) => setDealValueInput(e.target.value)}
+                    className={`${inputClass} tabular-nums`}
+                  />
+                </div>
 
-          {/* Inline Conversation Preview & Quick Message (above Anotações Comerciais) */}
-          <section
-            id="crm-deal-conversation-preview"
-            className={`p-4 rounded-xl border space-y-3 ${
-              darkMode ? 'bg-[#202c33] border-[#2a3942]' : 'bg-white border-[#e9edef]'
-            }`}
-          >
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-[#00a884] min-w-0">
-                <MessageSquare className="w-3.5 h-3.5 shrink-0" />
-                <span className="truncate">Conversa do lead</span>
+                <div>
+                  <label className={labelClass}>Etapa do funil</label>
+                  <select
+                    value={deal.stageId}
+                    disabled={isMoving}
+                    onChange={(e) => {
+                      const nextStage = stages.find((s) => s.id === e.target.value);
+                      if (nextStage && nextStage.id !== deal.stageId) {
+                        onRequestStageMove(deal, nextStage);
+                      }
+                    }}
+                    className={inputClass}
+                  >
+                    {stages.map((st) => (
+                      <option key={st.id} value={st.id}>
+                        {st.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
 
-              <div className="flex items-center gap-1.5 shrink-0">
-                {deal.conversationId && isOfficialWindowApplicable && windowState.status !== 'not_applicable' && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label className={labelClass}>Responsável</label>
+                  <select
+                    value={assignedAgentId}
+                    onChange={(e) => setAssignedAgentId(e.target.value)}
+                    className={inputClass}
+                  >
+                    <option value="">Sem responsável</option>
+                    {accountAgents.map((ag) => (
+                      <option key={ag.id} value={ag.userId || ag.id}>
+                        {ag.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className={labelClass}>Previsão de fechamento</label>
+                  <input
+                    type="date"
+                    value={expectedCloseDate}
+                    onChange={(e) => setExpectedCloseDate(e.target.value)}
+                    className={inputClass}
+                  />
+                </div>
+              </div>
+
+              {deal.status === 'lost' && (
+                <div>
+                  <label className={labelClass}>Motivo da perda</label>
+                  <input
+                    type="text"
+                    value={lossReason}
+                    onChange={(e) => setLossReason(e.target.value)}
+                    placeholder="Informe o motivo da perda..."
+                    className={inputClass}
+                  />
+                </div>
+              )}
+
+              <div className="flex items-center justify-between pt-0.5">
+                {saveFeedback ? (
+                  <span className="text-xs text-[#00a884] font-medium inline-flex items-center gap-1">
+                    <Check className="w-3.5 h-3.5" />
+                    {saveFeedback}
+                  </span>
+                ) : (
+                  <span />
+                )}
+                <button
+                  type="submit"
+                  disabled={isSavingDeal}
+                  className="px-3 py-1.5 rounded-lg bg-[#00a884] hover:bg-[#02906f] text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60"
+                >
+                  {isSavingDeal ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Save className="w-3.5 h-3.5" />
+                  )}
+                  <span>Salvar alterações</span>
+                </button>
+              </div>
+            </form>
+          )}
+        </section>
+
+        {/* PRIMARY AREA: Conversation Preview & Quick Message (takes all remaining vertical height) */}
+        <section
+          id="crm-deal-conversation-preview"
+          className={`flex-1 min-h-0 flex flex-col ${
+            darkMode ? 'bg-[#111b21]' : 'bg-white'
+          }`}
+        >
+          {/* Conversation Toolbar */}
+          <div
+            className={`px-3.5 py-2 border-b flex items-center justify-between gap-2 shrink-0 ${
+              darkMode ? 'bg-[#202c33]/70 border-[#222e35]' : 'bg-[#f8fafb] border-[#e9edef]'
+            }`}
+          >
+            <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[#00a884] min-w-0">
+              <MessageSquare className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">Conversa do lead</span>
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              {deal.conversationId &&
+                isOfficialWindowApplicable &&
+                windowState.status !== 'not_applicable' && (
                   <span
                     id="crm-deal-window-badge"
                     data-window-status={windowState.status}
@@ -668,157 +796,164 @@ export const CRMDealDetailDrawer: React.FC<CRMDealDetailDrawerProps> = ({
                     <span>{windowState.isLoading ? '...' : windowState.formattedRemaining}</span>
                   </span>
                 )}
-                {deal.conversationId && (
-                  <button
-                    type="button"
-                    onClick={() => setIsChatExpanded((v) => !v)}
-                    className={`p-1 rounded-md transition-colors cursor-pointer ${
-                      darkMode
-                        ? 'text-[#aebac1] hover:bg-[#2a3942]'
-                        : 'text-[#54656f] hover:bg-[#f0f2f5]'
-                    }`}
-                    title={isChatExpanded ? 'Reduzir preview' : 'Expandir preview'}
-                    aria-label={isChatExpanded ? 'Reduzir preview da conversa' : 'Expandir preview da conversa'}
-                  >
-                    {isChatExpanded ? (
-                      <Minimize2 className="w-3.5 h-3.5" />
-                    ) : (
-                      <Maximize2 className="w-3.5 h-3.5" />
-                    )}
-                  </button>
-                )}
-              </div>
+              {deal.conversationId && (
+                <button
+                  type="button"
+                  onClick={() => setIsChatExpanded((v) => !v)}
+                  className={`hidden sm:inline-flex p-1 rounded-md transition-colors cursor-pointer ${
+                    darkMode
+                      ? 'text-[#aebac1] hover:bg-[#2a3942]'
+                      : 'text-[#54656f] hover:bg-[#e9edef]'
+                  }`}
+                  title={isChatExpanded ? 'Reduzir largura do painel' : 'Ampliar largura do painel'}
+                  aria-label={isChatExpanded ? 'Reduzir largura do painel' : 'Ampliar largura do painel'}
+                >
+                  {isChatExpanded ? (
+                    <Minimize2 className="w-3.5 h-3.5" />
+                  ) : (
+                    <Maximize2 className="w-3.5 h-3.5" />
+                  )}
+                </button>
+              )}
             </div>
+          </div>
 
-            {!deal.conversationId ? (
-              <p className={`text-xs italic ${darkMode ? 'text-[#8696a0]' : 'text-[#667781]'}`}>
+          {!deal.conversationId ? (
+            <div className="flex-1 flex items-center justify-center p-6">
+              <p className={`text-xs italic text-center ${darkMode ? 'text-[#8696a0]' : 'text-[#667781]'}`}>
                 Nenhuma conversa vinculada a esta oportunidade.
               </p>
-            ) : (
-              <>
-                {/* Message Preview Feed */}
-                <div
-                  ref={chatScrollRef}
-                  className={`rounded-xl border overflow-y-auto px-2.5 py-2.5 space-y-1.5 transition-all ${
-                    isChatExpanded ? 'max-h-96 min-h-[220px]' : 'max-h-56 min-h-[120px]'
-                  } ${
-                    darkMode
-                      ? 'bg-[#0b141a] border-[#2a3942]'
-                      : 'bg-[#efeae2]/65 border-[#d1d7db]'
-                  }`}
-                >
-                  {isLoadingChat && visibleMessages.length === 0 ? (
-                    <div className="py-6 flex items-center justify-center gap-2 text-xs text-[#8696a0]">
-                      <Loader2 className="w-4 h-4 animate-spin text-[#00a884]" />
-                      <span>Carregando conversa...</span>
-                    </div>
-                  ) : visibleMessages.length === 0 ? (
+            </div>
+          ) : (
+            <>
+              {/* Full-height Scrollable Message Feed */}
+              <div
+                ref={chatScrollRef}
+                className={`flex-1 min-h-0 overflow-y-auto px-3 py-3 space-y-1.5 ${
+                  darkMode ? 'bg-[#0b141a]' : 'bg-[#efeae2]/65'
+                }`}
+              >
+                {isLoadingChat && visibleMessages.length === 0 ? (
+                  <div className="h-full flex items-center justify-center gap-2 text-xs text-[#8696a0]">
+                    <Loader2 className="w-4 h-4 animate-spin text-[#00a884]" />
+                    <span>Carregando conversa...</span>
+                  </div>
+                ) : visibleMessages.length === 0 ? (
+                  <div className="h-full flex items-center justify-center">
                     <p
-                      className={`py-6 text-center text-xs italic ${
+                      className={`text-center text-xs italic ${
                         darkMode ? 'text-[#8696a0]' : 'text-[#667781]'
                       }`}
                     >
                       Nenhuma mensagem registrada nesta conversa ainda.
                     </p>
-                  ) : (
-                    visibleMessages.map((msg) => {
-                      const isIncoming = msg.senderType === 'contact' || msg.senderType === 'customer';
-                      const { label: dayLabel, dayKey } = getChatDateSeparatorLabel(
-                        msg.createdAt || msg.timestamp
-                      );
-                      const showDaySeparator = dayKey !== lastDayKey;
-                      lastDayKey = dayKey;
+                  </div>
+                ) : (
+                  visibleMessages.map((msg) => {
+                    const isIncoming =
+                      msg.senderType === 'contact' || msg.senderType === 'customer';
+                    const { label: dayLabel, dayKey } = getChatDateSeparatorLabel(
+                      msg.createdAt || msg.timestamp
+                    );
+                    const showDaySeparator = dayKey !== lastDayKey;
+                    lastDayKey = dayKey;
 
-                      const senderTag =
-                        msg.senderType === 'ai'
-                          ? 'IA'
-                          : msg.senderType === 'coexistence_mobile'
-                          ? 'Celular'
-                          : msg.senderType === 'agent'
-                          ? 'Atendente'
-                          : null;
+                    const senderTag =
+                      msg.senderType === 'ai'
+                        ? 'IA'
+                        : msg.senderType === 'coexistence_mobile'
+                        ? 'Celular'
+                        : msg.senderType === 'agent'
+                        ? 'Atendente'
+                        : null;
 
-                      const isImage =
-                        msg.contentType === 'image' && isSafePreviewImageUrl(msg.mediaUrl);
-                      const hasNonTextMedia =
-                        msg.contentType && msg.contentType !== 'text' && !isImage;
-                      const formattedPreview = hasNonTextMedia
-                        ? formatCRMMessagePreviewText(msg.content, msg.contentType)
-                        : msg.content;
+                    const isImage =
+                      msg.contentType === 'image' && isSafePreviewImageUrl(msg.mediaUrl);
+                    const hasNonTextMedia =
+                      msg.contentType && msg.contentType !== 'text' && !isImage;
+                    const formattedPreview = hasNonTextMedia
+                      ? formatCRMMessagePreviewText(msg.content, msg.contentType)
+                      : msg.content;
 
-                      return (
-                        <React.Fragment key={msg.id}>
-                          {showDaySeparator && (
-                            <div className="flex justify-center my-1.5">
-                              <span
-                                className={`px-2 py-0.5 rounded-md text-[10px] font-medium ${
-                                  darkMode
-                                    ? 'bg-[#182229] text-[#8696a0]'
-                                    : 'bg-white/90 text-[#54656f]'
-                                }`}
-                              >
-                                {dayLabel}
-                              </span>
-                            </div>
-                          )}
-                          <div className={`flex ${isIncoming ? 'justify-start' : 'justify-end'}`}>
-                            <div
-                              className={`max-w-[86%] rounded-lg px-2.5 py-1.5 text-xs shadow-xs ${
-                                isIncoming
-                                  ? darkMode
-                                    ? 'bg-[#202c33] text-[#e9edef]'
-                                    : 'bg-white text-[#111b21]'
-                                  : darkMode
-                                  ? 'bg-[#005c4b] text-[#e9edef]'
-                                  : 'bg-[#d9fdd3] text-[#111b21]'
+                    return (
+                      <React.Fragment key={msg.id}>
+                        {showDaySeparator && (
+                          <div className="flex justify-center my-2">
+                            <span
+                              className={`px-2 py-0.5 rounded-md text-[10px] font-medium ${
+                                darkMode
+                                  ? 'bg-[#182229] text-[#8696a0]'
+                                  : 'bg-white/90 text-[#54656f]'
                               }`}
                             >
-                              {!isIncoming && senderTag && (
-                                <span
-                                  className={`block text-[9px] font-semibold mb-0.5 ${
-                                    darkMode ? 'text-emerald-200/80' : 'text-[#008f6f]'
-                                  }`}
-                                >
-                                  {senderTag}
-                                </span>
-                              )}
-                              {isImage && (
-                                <img
-                                  src={msg.mediaUrl}
-                                  alt="Mídia enviada"
-                                  className="rounded-md max-h-32 w-auto object-cover mb-1"
-                                  loading="lazy"
-                                />
-                              )}
-                              {(!isImage || (msg.content && !/^https?:\/\//i.test(msg.content.trim()))) && (
-                                <div className="whitespace-pre-wrap break-words leading-snug">
-                                  {hasNonTextMedia ? (
-                                    <span>{formattedPreview}</span>
-                                  ) : (
-                                    <WhatsAppFormattedText text={formattedPreview || ''} />
-                                  )}
-                                </div>
-                              )}
-                              <div
-                                className={`text-[9px] text-right mt-0.5 tabular-nums ${
-                                  darkMode ? 'text-[#aebac1]/75' : 'text-[#667781]'
+                              {dayLabel}
+                            </span>
+                          </div>
+                        )}
+                        <div className={`flex ${isIncoming ? 'justify-start' : 'justify-end'}`}>
+                          <div
+                            className={`max-w-[85%] rounded-lg px-2.5 py-1.5 text-xs shadow-xs ${
+                              isIncoming
+                                ? darkMode
+                                  ? 'bg-[#202c33] text-[#e9edef]'
+                                  : 'bg-white text-[#111b21]'
+                                : darkMode
+                                ? 'bg-[#005c4b] text-[#e9edef]'
+                                : 'bg-[#d9fdd3] text-[#111b21]'
+                            }`}
+                          >
+                            {!isIncoming && senderTag && (
+                              <span
+                                className={`block text-[9px] font-semibold mb-0.5 ${
+                                  darkMode ? 'text-emerald-200/80' : 'text-[#008f6f]'
                                 }`}
                               >
-                                {formatSaoPauloTime(msg.createdAt || msg.timestamp)}
+                                {senderTag}
+                              </span>
+                            )}
+                            {isImage && (
+                              <img
+                                src={msg.mediaUrl}
+                                alt="Mídia enviada"
+                                className="rounded-md max-h-44 w-auto object-cover mb-1"
+                                loading="lazy"
+                              />
+                            )}
+                            {(!isImage ||
+                              (msg.content && !/^https?:\/\//i.test(msg.content.trim()))) && (
+                              <div className="whitespace-pre-wrap break-words leading-snug">
+                                {hasNonTextMedia ? (
+                                  <span>{formattedPreview}</span>
+                                ) : (
+                                  <WhatsAppFormattedText text={formattedPreview || ''} />
+                                )}
                               </div>
+                            )}
+                            <div
+                              className={`text-[9px] text-right mt-0.5 tabular-nums ${
+                                darkMode ? 'text-[#aebac1]/75' : 'text-[#667781]'
+                              }`}
+                            >
+                              {formatSaoPauloTime(msg.createdAt || msg.timestamp)}
                             </div>
                           </div>
-                        </React.Fragment>
-                      );
-                    })
-                  )}
-                </div>
+                        </div>
+                      </React.Fragment>
+                    );
+                  })
+                )}
+              </div>
 
-                {/* Window Expired / Unknown Warning */}
+              {/* Pinned Bottom Composer & Window Alerts */}
+              <div
+                className={`px-3 py-2 border-t space-y-1.5 shrink-0 ${
+                  darkMode ? 'bg-[#202c33] border-[#222e35]' : 'bg-[#f0f2f5] border-[#e9edef]'
+                }`}
+              >
                 {isQuickSendBlocked && (
                   <div
                     id="crm-deal-window-blocked-banner"
-                    className={`p-2.5 rounded-lg border text-[11px] flex items-start gap-2 ${
+                    className={`p-2 rounded-lg border text-[11px] flex items-start gap-2 ${
                       isChannelUnknownBlocked
                         ? darkMode
                           ? 'bg-amber-950/35 border-amber-500/40 text-amber-200'
@@ -850,13 +985,12 @@ export const CRMDealDetailDrawer: React.FC<CRMDealDetailDrawerProps> = ({
                   </div>
                 )}
 
-                {/* Quick Message Composer */}
                 {onSendMessage && (
-                  <form onSubmit={handleSendQuickMessage} className="space-y-2">
+                  <form onSubmit={handleSendQuickMessage} className="space-y-1">
                     <div className="flex items-end gap-2">
                       <textarea
                         id="crm-quick-message-input"
-                        rows={2}
+                        rows={1}
                         value={quickMsgInput}
                         disabled={isQuickSendBlocked || isSendingQuickMsg}
                         onChange={(e) => setQuickMsgInput(e.target.value)}
@@ -869,9 +1003,9 @@ export const CRMDealDetailDrawer: React.FC<CRMDealDetailDrawerProps> = ({
                         placeholder={
                           isQuickSendBlocked
                             ? 'Envio bloqueado para este canal/janela.'
-                            : 'Enviar mensagem rápida para o cliente...'
+                            : 'Enviar mensagem rápida...'
                         }
-                        className={`${inputClass} resize-none flex-1 disabled:opacity-60`}
+                        className={`${inputClass} resize-none flex-1 min-h-[38px] max-h-24 disabled:opacity-60`}
                       />
                       <button
                         id="crm-quick-message-send"
@@ -879,7 +1013,7 @@ export const CRMDealDetailDrawer: React.FC<CRMDealDetailDrawerProps> = ({
                         disabled={
                           isQuickSendBlocked || isSendingQuickMsg || !quickMsgInput.trim()
                         }
-                        className="px-3 py-2 rounded-lg bg-[#00a884] hover:bg-[#02906f] text-white text-xs font-semibold inline-flex items-center justify-center gap-1 transition-colors cursor-pointer disabled:opacity-50 shrink-0 h-[38px]"
+                        className="px-3 py-2 rounded-lg bg-[#00a884] hover:bg-[#02906f] text-white text-xs font-semibold inline-flex items-center justify-center transition-colors cursor-pointer disabled:opacity-50 shrink-0 h-[38px]"
                         title="Enviar mensagem rápida"
                         aria-label="Enviar mensagem rápida"
                       >
@@ -890,7 +1024,7 @@ export const CRMDealDetailDrawer: React.FC<CRMDealDetailDrawerProps> = ({
                         )}
                       </button>
                     </div>
-                    <div className="flex items-center justify-between text-[10px]">
+                    <div className="flex items-center justify-between text-[10px] px-0.5">
                       {quickMsgFeedback ? (
                         <span className="text-[#00a884] font-medium inline-flex items-center gap-1">
                           <Check className="w-3 h-3" />
@@ -898,7 +1032,7 @@ export const CRMDealDetailDrawer: React.FC<CRMDealDetailDrawerProps> = ({
                         </span>
                       ) : (
                         <span className={darkMode ? 'text-[#8696a0]' : 'text-[#667781]'}>
-                          Enter para enviar · Shift+Enter quebra linha
+                          Enter envia · Shift+Enter quebra linha
                         </span>
                       )}
                       <button
@@ -911,138 +1045,357 @@ export const CRMDealDetailDrawer: React.FC<CRMDealDetailDrawerProps> = ({
                     </div>
                   </form>
                 )}
-              </>
-            )}
-          </section>
-
-          {/* Commercial Notes (crm_activities) */}
-          <section
-            className={`p-4 rounded-xl border space-y-3 ${
-              darkMode ? 'bg-[#202c33] border-[#2a3942]' : 'bg-white border-[#e9edef]'
-            }`}
-          >
-            <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-[#00a884]">
-              <StickyNote className="w-3.5 h-3.5" />
-              <span>Anotações comerciais</span>
-            </div>
-
-            <form onSubmit={handleAddNote} className="space-y-2">
-              <textarea
-                rows={2}
-                value={noteInput}
-                onChange={(e) => setNoteInput(e.target.value)}
-                placeholder="Registrar observação, negociação ou próximo passo..."
-                className={`${inputClass} resize-none`}
-              />
-              <div className="flex justify-end">
-                <button
-                  type="submit"
-                  disabled={isSavingNote || !noteInput.trim()}
-                  className="px-3 py-1.5 rounded-lg bg-[#00a884] hover:bg-[#02906f] text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
-                >
-                  {isSavingNote ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <Send className="w-3.5 h-3.5" />
-                  )}
-                  <span>Adicionar nota</span>
-                </button>
               </div>
-            </form>
+            </>
+          )}
+        </section>
 
-            {isLoadingDetails ? (
-              <div className="py-3 text-xs text-[#8696a0] flex items-center gap-2">
-                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#00a884]" />
-                <span>Carregando anotações...</span>
-              </div>
-            ) : activities.length === 0 ? (
-              <p className={`text-xs italic ${darkMode ? 'text-[#8696a0]' : 'text-[#667781]'}`}>
-                Nenhuma anotação registrada nesta oportunidade.
-              </p>
-            ) : (
-              <div className="space-y-2 max-h-56 overflow-y-auto pr-0.5">
-                {activities.map((act) => (
-                  <div
-                    key={act.id}
-                    className={`p-2.5 rounded-lg border text-xs ${
-                      darkMode ? 'bg-[#111b21] border-[#2a3942]' : 'bg-[#f8fafb] border-[#e9edef]'
+        {/* SECONDARY FOOTER: Compact Collapsible Notes + Clickable Movement History Line */}
+        <div
+          className={`shrink-0 border-t divide-y ${
+            darkMode
+              ? 'bg-[#182229] border-[#222e35] divide-[#222e35]'
+              : 'bg-[#f8fafb] border-[#e9edef] divide-[#e9edef]'
+          }`}
+        >
+          {/* Objective 2: Anotações comerciais (collapsed by default with note icon + "+" button) */}
+          <section id="crm-deal-notes-section">
+            <button
+              id="crm-deal-notes-toggle"
+              type="button"
+              onClick={() => setIsNotesExpanded((v) => !v)}
+              aria-expanded={isNotesExpanded}
+              aria-controls="crm-deal-notes-panel"
+              className={`w-full px-3.5 py-2.5 flex items-center justify-between gap-2 text-left transition-colors cursor-pointer ${
+                darkMode ? 'hover:bg-[#202c33]' : 'hover:bg-[#f0f2f5]'
+              }`}
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <StickyNote className="w-3.5 h-3.5 text-[#00a884] shrink-0" />
+                <span className="text-[11px] font-semibold uppercase tracking-wider text-[#00a884] truncate">
+                  Anotações comerciais
+                </span>
+                {!isLoadingDetails && activities.length > 0 && (
+                  <span
+                    className={`text-[11px] font-semibold tabular-nums ${
+                      darkMode ? 'text-[#8696a0]' : 'text-[#667781]'
                     }`}
                   >
-                    <p className="whitespace-pre-wrap leading-relaxed">{act.description}</p>
-                    <div
-                      className={`mt-1.5 flex items-center justify-between text-[10px] ${
-                        darkMode ? 'text-[#8696a0]' : 'text-[#667781]'
-                      }`}
-                    >
-                      <span>{act.authorName || 'Anotação'}</span>
-                      <span>{formatSaoPauloFull(act.createdAt)}</span>
-                    </div>
-                  </div>
-                ))}
+                    ({activities.length})
+                  </span>
+                )}
+                {isLoadingDetails && (
+                  <Loader2 className="w-3 h-3 animate-spin text-[#8696a0] shrink-0" />
+                )}
               </div>
-            )}
-          </section>
 
-          {/* Read-only Stage Movement History (crm_stage_history) */}
-          <section
-            className={`p-4 rounded-xl border space-y-3 ${
-              darkMode ? 'bg-[#202c33] border-[#2a3942]' : 'bg-white border-[#e9edef]'
-            }`}
-          >
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-[#00a884]">
-                <History className="w-3.5 h-3.5" />
-                <span>Histórico de movimentações</span>
-              </div>
-              <span className={`text-[10px] ${darkMode ? 'text-[#8696a0]' : 'text-[#667781]'}`}>
-                Somente leitura
+              <span
+                id="crm-deal-notes-plus-btn"
+                aria-hidden="true"
+                className={`w-6 h-6 rounded-md border inline-flex items-center justify-center shrink-0 transition-colors ${
+                  isNotesExpanded
+                    ? darkMode
+                      ? 'bg-[#00a884]/20 border-[#00a884]/40 text-[#00a884]'
+                      : 'bg-teal-50 border-teal-200 text-teal-700'
+                    : darkMode
+                    ? 'bg-[#202c33] border-[#2a3942] text-[#e9edef]'
+                    : 'bg-white border-[#d1d7db] text-[#111b21]'
+                }`}
+              >
+                {isNotesExpanded ? (
+                  <Minus className="w-3.5 h-3.5" />
+                ) : (
+                  <Plus className="w-3.5 h-3.5" />
+                )}
               </span>
-            </div>
+            </button>
 
-            {isLoadingDetails ? (
-              <div className="py-3 text-xs text-[#8696a0] flex items-center gap-2">
-                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#00a884]" />
-                <span>Carregando histórico...</span>
-              </div>
-            ) : history.length === 0 ? (
-              <p className={`text-xs italic ${darkMode ? 'text-[#8696a0]' : 'text-[#667781]'}`}>
-                Nenhuma mudança de etapa registrada ainda.
-              </p>
-            ) : (
-              <div className="space-y-2 max-h-56 overflow-y-auto pr-0.5">
-                {history.map((item) => (
-                  <div
-                    key={item.id}
-                    className={`p-2.5 rounded-lg border text-xs ${
-                      darkMode ? 'bg-[#111b21] border-[#2a3942]' : 'bg-[#f8fafb] border-[#e9edef]'
-                    }`}
-                  >
-                    <div className="font-medium leading-snug">
-                      {item.fromStageName ? (
-                        <span>
-                          {item.fromStageName} → <span className="text-[#00a884]">{item.toStageName || 'Nova etapa'}</span>
-                        </span>
-                      ) : (
-                        <span>
-                          Criada em <span className="text-[#00a884]">{item.toStageName || 'Etapa inicial'}</span>
-                        </span>
-                      )}
-                    </div>
-                    <div
-                      className={`mt-1 flex items-center justify-between text-[10px] ${
-                        darkMode ? 'text-[#8696a0]' : 'text-[#667781]'
-                      }`}
+            {isNotesExpanded && (
+              <div
+                id="crm-deal-notes-panel"
+                className={`px-3.5 pb-3 pt-1 space-y-2.5 max-h-[36vh] overflow-y-auto ${
+                  darkMode ? 'bg-[#182229]' : 'bg-[#f8fafb]'
+                }`}
+              >
+                <form onSubmit={handleAddNote} className="space-y-2">
+                  <textarea
+                    ref={noteInputRef}
+                    id="crm-deal-note-input"
+                    rows={2}
+                    value={noteInput}
+                    onChange={(e) => setNoteInput(e.target.value)}
+                    placeholder="Registrar observação, negociação ou próximo passo..."
+                    className={`${inputClass} resize-none`}
+                  />
+                  <div className="flex justify-end">
+                    <button
+                      type="submit"
+                      disabled={isSavingNote || !noteInput.trim()}
+                      className="px-3 py-1.5 rounded-lg bg-[#00a884] hover:bg-[#02906f] text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
                     >
-                      <span>{item.changedByName || ''}</span>
-                      <span>{formatSaoPauloFull(item.createdAt)}</span>
-                    </div>
+                      {isSavingNote ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Send className="w-3.5 h-3.5" />
+                      )}
+                      <span>Adicionar nota</span>
+                    </button>
                   </div>
-                ))}
+                </form>
+
+                {isLoadingDetails ? (
+                  <div className="py-2 text-xs text-[#8696a0] flex items-center gap-2">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-[#00a884]" />
+                    <span>Carregando anotações...</span>
+                  </div>
+                ) : activities.length === 0 ? (
+                  <p className={`text-xs italic ${darkMode ? 'text-[#8696a0]' : 'text-[#667781]'}`}>
+                    Nenhuma anotação registrada nesta oportunidade.
+                  </p>
+                ) : (
+                  <div className="space-y-2 pr-0.5">
+                    {activities.map((act) => (
+                      <div
+                        key={act.id}
+                        className={`p-2.5 rounded-lg border text-xs ${
+                          darkMode
+                            ? 'bg-[#111b21] border-[#2a3942]'
+                            : 'bg-white border-[#e9edef]'
+                        }`}
+                      >
+                        <p className="whitespace-pre-wrap leading-relaxed">{act.description}</p>
+                        <div
+                          className={`mt-1.5 flex items-center justify-between text-[10px] ${
+                            darkMode ? 'text-[#8696a0]' : 'text-[#667781]'
+                          }`}
+                        >
+                          <span>{act.authorName || 'Anotação'}</span>
+                          <span>{formatSaoPauloFull(act.createdAt)}</span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
           </section>
+
+          {/* Objective 3: Histórico de movimentações (compact clickable row -> opens modal) */}
+          <button
+            id="crm-deal-history-trigger"
+            type="button"
+            onClick={() => setIsHistoryModalOpen(true)}
+            className={`w-full px-3.5 py-2.5 flex items-center justify-between gap-2 text-left transition-colors cursor-pointer ${
+              darkMode ? 'hover:bg-[#202c33]' : 'hover:bg-[#f0f2f5]'
+            }`}
+          >
+            <div className="flex items-center gap-2 min-w-0 flex-1">
+              <History className="w-3.5 h-3.5 text-[#00a884] shrink-0" />
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-[#00a884] shrink-0">
+                Histórico de movimentações
+              </span>
+              {!isLoadingDetails && history.length > 0 && (
+                <span
+                  className={`text-[11px] font-semibold tabular-nums shrink-0 ${
+                    darkMode ? 'text-[#8696a0]' : 'text-[#667781]'
+                  }`}
+                >
+                  ({history.length})
+                </span>
+              )}
+              {!isLoadingDetails && latestHistoryItem && (
+                <span
+                  className={`hidden sm:inline text-[10.5px] truncate ${
+                    darkMode ? 'text-[#8696a0]' : 'text-[#667781]'
+                  }`}
+                  title={formatSaoPauloFull(latestHistoryItem.createdAt)}
+                >
+                  · {formatSaoPauloFull(latestHistoryItem.createdAt)}
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1 shrink-0">
+              {isLoadingDetails ? (
+                <Loader2 className="w-3 h-3 animate-spin text-[#8696a0]" />
+              ) : (
+                <span className={`text-[10px] ${darkMode ? 'text-[#8696a0]' : 'text-[#667781]'}`}>
+                  Ver completo
+                </span>
+              )}
+              <ChevronRight
+                className={`w-3.5 h-3.5 ${darkMode ? 'text-[#8696a0]' : 'text-[#667781]'}`}
+              />
+            </div>
+          </button>
         </div>
       </aside>
+
+      {/* Chronological Movement History Modal */}
+      {isHistoryModalOpen && (
+        <div
+          id="crm-deal-history-modal"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="crm-deal-history-modal-title"
+          className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-black/65 backdrop-blur-[1px]"
+          onClick={(e) => {
+            e.stopPropagation();
+            setIsHistoryModalOpen(false);
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className={`w-full max-w-lg max-h-[82vh] flex flex-col rounded-2xl border shadow-2xl overflow-hidden ${
+              darkMode
+                ? 'bg-[#111b21] border-[#2a3942] text-[#e9edef]'
+                : 'bg-white border-[#e9edef] text-[#111b21]'
+            }`}
+          >
+            {/* Modal Header */}
+            <div
+              className={`px-4 py-3 border-b flex items-center justify-between gap-3 shrink-0 ${
+                darkMode ? 'bg-[#202c33] border-[#222e35]' : 'bg-[#f0f2f5] border-[#e9edef]'
+              }`}
+            >
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <History className="w-4 h-4 text-[#00a884] shrink-0" />
+                  <h3
+                    id="crm-deal-history-modal-title"
+                    className="font-semibold text-sm truncate"
+                  >
+                    Histórico de movimentações
+                  </h3>
+                </div>
+                <p
+                  className={`text-[11px] truncate mt-0.5 ${
+                    darkMode ? 'text-[#8696a0]' : 'text-[#54656f]'
+                  }`}
+                >
+                  {deal.title} · ordem cronológica · somente leitura
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsHistoryModalOpen(false)}
+                className={`p-1.5 rounded-full transition-colors cursor-pointer shrink-0 ${
+                  darkMode
+                    ? 'hover:bg-[#374248] text-[#aebac1]'
+                    : 'hover:bg-[#e2e6ea] text-[#54656f]'
+                }`}
+                aria-label="Fechar histórico de movimentações"
+                title="Fechar"
+              >
+                <X className="w-4.5 h-4.5" />
+              </button>
+            </div>
+
+            {/* Modal Body: Chronological Timeline */}
+            <div className="flex-1 overflow-y-auto p-4">
+              {isLoadingDetails ? (
+                <div className="py-10 flex items-center justify-center gap-2 text-xs text-[#8696a0]">
+                  <Loader2 className="w-4 h-4 animate-spin text-[#00a884]" />
+                  <span>Carregando histórico...</span>
+                </div>
+              ) : chronologicalHistory.length === 0 ? (
+                <p
+                  className={`py-10 text-center text-xs italic ${
+                    darkMode ? 'text-[#8696a0]' : 'text-[#667781]'
+                  }`}
+                >
+                  Nenhuma mudança de etapa registrada ainda.
+                </p>
+              ) : (
+                <ol className="relative space-y-3 pl-5">
+                  <span
+                    aria-hidden="true"
+                    className={`absolute left-[7px] top-2 bottom-2 w-px ${
+                      darkMode ? 'bg-[#2a3942]' : 'bg-[#d1d7db]'
+                    }`}
+                  />
+                  {chronologicalHistory.map((item, idx) => {
+                    const isLatest = idx === chronologicalHistory.length - 1;
+                    return (
+                      <li key={item.id} className="relative">
+                        <span
+                          aria-hidden="true"
+                          className={`absolute -left-5 top-3 w-3.5 h-3.5 rounded-full border-2 ${
+                            isLatest
+                              ? 'bg-[#00a884] border-[#00a884]/35'
+                              : darkMode
+                              ? 'bg-[#202c33] border-[#3b4d57]'
+                              : 'bg-white border-[#aebac1]'
+                          }`}
+                        />
+                        <div
+                          className={`p-3 rounded-xl border text-xs ${
+                            darkMode
+                              ? 'bg-[#202c33] border-[#2a3942]'
+                              : 'bg-[#f8fafb] border-[#e9edef]'
+                          }`}
+                        >
+                          <div className="font-medium leading-snug flex flex-wrap items-center gap-1.5">
+                            {item.fromStageName ? (
+                              <>
+                                <span>{item.fromStageName}</span>
+                                <ArrowRight className="w-3 h-3 text-[#8696a0] shrink-0" />
+                                <span className="text-[#00a884] font-semibold">
+                                  {item.toStageName || 'Nova etapa'}
+                                </span>
+                              </>
+                            ) : (
+                              <span>
+                                Criada em{' '}
+                                <span className="text-[#00a884] font-semibold">
+                                  {item.toStageName || 'Etapa inicial'}
+                                </span>
+                              </span>
+                            )}
+                          </div>
+                          <div
+                            className={`mt-1.5 flex items-center justify-between gap-2 text-[10.5px] ${
+                              darkMode ? 'text-[#8696a0]' : 'text-[#667781]'
+                            }`}
+                          >
+                            <span className="truncate">{item.changedByName || ''}</span>
+                            <span className="tabular-nums shrink-0">
+                              {formatSaoPauloFull(item.createdAt)}
+                            </span>
+                          </div>
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ol>
+              )}
+            </div>
+
+            {/* Modal Footer */}
+            <div
+              className={`px-4 py-2.5 border-t flex items-center justify-between shrink-0 ${
+                darkMode ? 'bg-[#182229] border-[#222e35]' : 'bg-[#f8fafb] border-[#e9edef]'
+              }`}
+            >
+              <span className={`text-[11px] tabular-nums ${darkMode ? 'text-[#8696a0]' : 'text-[#667781]'}`}>
+                {chronologicalHistory.length}{' '}
+                {chronologicalHistory.length === 1 ? 'registro' : 'registros'}
+              </span>
+              <button
+                type="button"
+                onClick={() => setIsHistoryModalOpen(false)}
+                className={`px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer ${
+                  darkMode
+                    ? 'bg-[#202c33] border-[#2a3942] text-[#e9edef] hover:bg-[#2a3942]'
+                    : 'bg-white border-[#d1d7db] text-[#111b21] hover:bg-[#f0f2f5]'
+                }`}
+              >
+                Fechar
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
