@@ -379,7 +379,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
 
   return (
     <div
-      className={`w-full md:w-80 lg:w-96 flex flex-col h-full border-l shrink-0 transition-colors duration-200 ${
+      className={`w-full xl:w-80 2xl:w-96 flex flex-col h-full border-l shrink-0 transition-colors duration-200 ${
         darkMode ? 'bg-[#111b21] border-[#222e35] text-[#e9edef]' : 'bg-[#f0f2f5] border-[#e9edef] text-[#111b21]'
       }`}
     >

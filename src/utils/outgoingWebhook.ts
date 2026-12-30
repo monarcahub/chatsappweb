@@ -86,3 +86,19 @@ export function evaluateOutgoingWebhookResponse(params: {
     status: 'sent',
   };
 }
+
+/**
+ * Monta os cabeçalhos HTTP para o webhook de saída incluindo o token de sessão
+ * autenticado do Supabase (sem uso de chaves privilegiadas ou segredos fixos no frontend).
+ */
+export function buildOutgoingWebhookHeaders(accessToken?: string | null): Record<string, string> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  const trimmed = typeof accessToken === 'string' ? accessToken.trim() : '';
+  if (trimmed) {
+    headers.Authorization = `Bearer ${trimmed}`;
+  }
+  return headers;
+}
+

@@ -42,7 +42,10 @@ import {
   isTemporarySignedStorageUrl,
   stripTemporaryMediaUrlMetadata,
 } from '../services/mediaStorage';
-import { evaluateOutgoingWebhookResponse } from '../utils/outgoingWebhook';
+import {
+  buildOutgoingWebhookHeaders,
+  evaluateOutgoingWebhookResponse,
+} from '../utils/outgoingWebhook';
 
 const ARCHIVED_STORAGE_KEY = 'chatsapp_archived_conv_ids';
 const TAGS_STORAGE_KEY = 'chatsapp_custom_tags_v1';
@@ -1800,8 +1803,8 @@ export function useSupabaseChat(
                 areConversationsListsEqual(prev, formattedConvs) ? prev : formattedConvs
               );
 
-              // Detecta se a viewport atual é dispositivo móvel (< 768px)
-              const isMobileViewport = typeof window !== 'undefined' ? window.innerWidth < 768 : false;
+              // Detecta se a viewport atual é mobile ou tablet (< 1280px)
+              const isMobileViewport = typeof window !== 'undefined' ? window.innerWidth < 1280 : false;
 
               let targetActiveId: string | null = null;
 
@@ -3503,7 +3506,69 @@ export function useSupabaseChat(
       // Reproduz som suave de envio
       playOutgoingNotificationSound();
 
-      // 3. Disparo ao Webhook Oficial de Saída configurado no n8n (registra wamid sem marcar delivered antecipadamente)
+      // 3. Persistência inicial da mensagem pendente com message_id original (evita duplicatas após resposta do webhook)
+      const persistedDbMediaUrl = persistentMediaUrl || null;
+      const basePersistMetadata: Record<string, any> = {
+        wamid: null,
+        metaMessageId: null,
+        outgoingWebhook: OUTGOING_WEBHOOK_URL,
+        agent_id: currentUser?.id || null,
+        webhookDelivered: false,
+        ...(persistedDbMediaUrl ? { mediaUrl: persistedDbMediaUrl } : {}),
+        ...cleanedCustomMeta,
+        ...persistentStorageMeta,
+      };
+
+      let dbPersistError: string | null = null;
+      let pendingRowReady = false;
+      if (isSupabaseConfigured) {
+        try {
+          const pendingInsertPayload: any = {
+            id: messageUuid,
+            account_id: resolvedAccountId,
+            conversation_id: convId,
+            sender_type: 'agent',
+            sender_name: senderName,
+            content: msgContent,
+            media_url: persistedDbMediaUrl,
+            content_type: msgType,
+            created_at: nowIso,
+            status: 'pending',
+            metadata: basePersistMetadata,
+          };
+
+          const { error: insertErr } = await supabase
+            .from('messages')
+            .insert(pendingInsertPayload);
+          if (insertErr) {
+            if (insertErr.code === '23505') {
+              pendingRowReady = true;
+            } else {
+              dbPersistError = insertErr.message || 'Erro ao persistir mensagem pendente no banco.';
+              console.warn('Erro ao inserir mensagem pendente no Supabase:', insertErr.message);
+            }
+          } else {
+            pendingRowReady = true;
+          }
+
+          await supabase
+            .from('conversations')
+            .update({
+              status: 'human',
+              unread_count: 0,
+              last_message_text: msgContent,
+              last_message_at: nowIso,
+              updated_at: nowIso,
+            })
+            .eq('id', convId)
+            .eq('account_id', resolvedAccountId);
+        } catch (err: any) {
+          dbPersistError = err?.message || 'Erro ao gravar mensagem pendente no Supabase.';
+          console.error('Erro ao gravar mensagem pendente no Supabase:', err);
+        }
+      }
+
+      // 4. Disparo autenticado ao Webhook Oficial de Saída (Authorization: Bearer <access_token>)
       let resolvedWamid = '';
       let webhookAccepted = false;
       let webhookError = '';
@@ -3513,73 +3578,94 @@ export function useSupabaseChat(
           : null;
 
       try {
-        const audioPayloadMeta =
-          msgType === 'audio'
-            ? {
-                mime_type: customMetadata?.mimeType || customMetadata?.mime_type || null,
-                file_name: customMetadata?.fileName || customMetadata?.file_name || null,
-                file_size_bytes:
-                  typeof customMetadata?.sizeBytes === 'number'
-                    ? customMetadata.sizeBytes
-                    : typeof customMetadata?.fileSizeBytes === 'number'
-                    ? customMetadata.fileSizeBytes
-                    : null,
-                duration_seconds:
-                  typeof customMetadata?.durationSeconds === 'number'
-                    ? customMetadata.durationSeconds
-                    : null,
-                audio_duration: audioDurationLabel || null,
-                storage_provider: storageRef?.provider || null,
-                storage_bucket: storageRef?.bucket || null,
-                storage_path: storageRef?.path || null,
-              }
-            : {};
+        let sessionAccessToken = '';
+        if (isSupabaseConfigured) {
+          const { data: sessionData } = await supabase.auth.getSession();
+          let activeSession = sessionData?.session || null;
+          const nowEpochSec = Math.floor(Date.now() / 1000);
+          if (
+            activeSession?.expires_at &&
+            activeSession.expires_at <= nowEpochSec + 15
+          ) {
+            const { data: refreshed } = await supabase.auth.refreshSession();
+            activeSession = refreshed?.session || activeSession;
+          }
+          sessionAccessToken = activeSession?.access_token?.trim() || '';
+          if (!sessionAccessToken) {
+            webhookError =
+              'Sessão expirada ou não autenticada. Faça login novamente para enviar mensagens.';
+          }
+        }
 
-        const payload = {
-          webhookUrl: OUTGOING_WEBHOOK_URL,
-          conversation_id: convId,
-          channel_id: channelId,
-          contact_id: contactIdForPayload || undefined,
-          contact_name: contactName,
-          contact_phone: contactPhone,
-          content: msgContent,
-          media_url: webhookMediaUrl,
-          message: [
-            {
-              content: msgContent,
-              content_type: msgType,
-              media_url: webhookMediaUrl,
-              ...audioPayloadMeta,
-            },
-          ],
-          content_type: msgType,
-          sender_type: 'agent',
-          sender_name: senderName,
-          agent_id: currentUser?.id || null,
-          account_id: resolvedAccountId,
-          message_id: messageUuid,
-          timestamp: nowIso,
-          ...audioPayloadMeta,
-        };
+        if (!isSupabaseConfigured || sessionAccessToken) {
+          const audioPayloadMeta =
+            msgType === 'audio'
+              ? {
+                  mime_type: customMetadata?.mimeType || customMetadata?.mime_type || null,
+                  file_name: customMetadata?.fileName || customMetadata?.file_name || null,
+                  file_size_bytes:
+                    typeof customMetadata?.sizeBytes === 'number'
+                      ? customMetadata.sizeBytes
+                      : typeof customMetadata?.fileSizeBytes === 'number'
+                      ? customMetadata.fileSizeBytes
+                      : null,
+                  duration_seconds:
+                    typeof customMetadata?.durationSeconds === 'number'
+                      ? customMetadata.durationSeconds
+                      : null,
+                  audio_duration: audioDurationLabel || null,
+                  storage_provider: storageRef?.provider || null,
+                  storage_bucket: storageRef?.bucket || null,
+                  storage_path: storageRef?.path || null,
+                }
+              : {};
 
-        try {
-          const direct = await fetch(OUTGOING_WEBHOOK_URL, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(payload),
-          });
-          const webhookData = await direct.json().catch(() => null);
-          const evaluation = evaluateOutgoingWebhookResponse({
-            httpOk: direct.ok,
-            httpStatus: direct.status,
-            body: webhookData,
-          });
-          webhookAccepted = evaluation.accepted;
-          resolvedWamid = evaluation.wamid;
-          webhookError = evaluation.error;
-        } catch (whErr: any) {
-          webhookError = whErr?.message || 'Falha de conexão com o webhook de saída.';
-          console.warn('[Webhook] Aviso ao enviar webhook de saída:', whErr);
+          const payload = {
+            webhookUrl: OUTGOING_WEBHOOK_URL,
+            conversation_id: convId,
+            channel_id: channelId,
+            contact_id: contactIdForPayload || undefined,
+            contact_name: contactName,
+            contact_phone: contactPhone,
+            content: msgContent,
+            media_url: webhookMediaUrl,
+            message: [
+              {
+                content: msgContent,
+                content_type: msgType,
+                media_url: webhookMediaUrl,
+                ...audioPayloadMeta,
+              },
+            ],
+            content_type: msgType,
+            sender_type: 'agent',
+            sender_name: senderName,
+            agent_id: currentUser?.id || null,
+            account_id: resolvedAccountId,
+            message_id: messageUuid,
+            timestamp: nowIso,
+            ...audioPayloadMeta,
+          };
+
+          try {
+            const direct = await fetch(OUTGOING_WEBHOOK_URL, {
+              method: 'POST',
+              headers: buildOutgoingWebhookHeaders(sessionAccessToken),
+              body: JSON.stringify(payload),
+            });
+            const webhookData = await direct.json().catch(() => null);
+            const evaluation = evaluateOutgoingWebhookResponse({
+              httpOk: direct.ok,
+              httpStatus: direct.status,
+              body: webhookData,
+            });
+            webhookAccepted = evaluation.accepted;
+            resolvedWamid = evaluation.wamid;
+            webhookError = evaluation.error;
+          } catch (whErr: any) {
+            webhookError = whErr?.message || 'Falha de conexão com o webhook de saída.';
+            console.warn('[Webhook] Aviso ao enviar webhook de saída:', whErr);
+          }
         }
       } catch (err: any) {
         webhookError = err?.message || 'Erro ao enviar ao webhook de saída.';
@@ -3588,8 +3674,38 @@ export function useSupabaseChat(
 
       // Retorno de wamid apenas confirma aceitação (sent); delivered e read chegam via eventos oficiais
       const finalStatus: Message['status'] = webhookAccepted ? 'sent' : 'failed';
+      const updatedMetadata: Record<string, any> = {
+        ...basePersistMetadata,
+        wamid: resolvedWamid || null,
+        metaMessageId: resolvedWamid || null,
+        webhookDelivered: webhookAccepted,
+        ...(webhookError ? { sendError: webhookError } : {}),
+      };
 
+      // 5. Atualiza o registro existente pelo message_id (sem criar duplicatas nem rebaixar delivered/read)
       if (myEpoch === accountEpochRef.current) {
+        const updateSeq = ++mutationSeqRef.current;
+        const msgEventMap = recentMsgEventsRef.current.get(convId);
+        const existingLocal = msgEventMap?.get(messageUuid)?.msg || newMsg;
+        const keepAdvancedStatus =
+          existingLocal.status === 'delivered' || existingLocal.status === 'read';
+        const effectiveLocalStatus: Message['status'] = keepAdvancedStatus
+          ? existingLocal.status
+          : finalStatus;
+        const nextLocalMsg: Message = {
+          ...existingLocal,
+          status: effectiveLocalStatus,
+          metadata: {
+            ...existingLocal.metadata,
+            ...(resolvedWamid
+              ? { wamid: resolvedWamid, metaMessageId: resolvedWamid }
+              : {}),
+            webhookDelivered: webhookAccepted,
+            ...(webhookError ? { sendError: webhookError } : {}),
+          },
+        };
+        msgEventMap?.set(messageUuid, { msg: nextLocalMsg, seq: updateSeq, atMs: Date.now() });
+
         setMessages((prev) => {
           const list = prev[convId] || [];
           return {
@@ -3598,7 +3714,8 @@ export function useSupabaseChat(
               m.id === messageUuid
                 ? {
                     ...m,
-                    status: finalStatus,
+                    status:
+                      m.status === 'delivered' || m.status === 'read' ? m.status : finalStatus,
                     metadata: {
                       ...m.metadata,
                       ...(resolvedWamid
@@ -3615,62 +3732,39 @@ export function useSupabaseChat(
         setConversations((prev) =>
           prev.map((c) =>
             c.id === convId && c.lastMessage?.senderType === 'agent'
-              ? { ...c, lastMessage: { ...c.lastMessage, status: finalStatus } }
+              ? {
+                  ...c,
+                  lastMessage: {
+                    ...c.lastMessage,
+                    status:
+                      c.lastMessage.status === 'delivered' || c.lastMessage.status === 'read'
+                        ? c.lastMessage.status
+                        : finalStatus,
+                  },
+                }
               : c
           )
         );
       }
 
-      // 4. Persistência no Supabase na tabela 'messages' com UUID válido
-      //    Sem gravar URLs assinadas temporárias como referência definitiva do arquivo
-      let dbPersistError: string | null = null;
-      if (isSupabaseConfigured) {
+      if (isSupabaseConfigured && pendingRowReady) {
         try {
-          const persistedDbMediaUrl = persistentMediaUrl || null;
-          const insertPayload: any = {
-            id: messageUuid,
-            account_id: resolvedAccountId,
-            conversation_id: convId,
-            sender_type: 'agent',
-            sender_name: senderName,
-            content: msgContent,
-            media_url: persistedDbMediaUrl,
-            content_type: msgType,
-            created_at: nowIso,
-            status: finalStatus,
-            metadata: {
-              wamid: resolvedWamid || null,
-              metaMessageId: resolvedWamid || null,
-              outgoingWebhook: OUTGOING_WEBHOOK_URL,
-              agent_id: currentUser?.id || null,
-              webhookDelivered: webhookAccepted,
-              ...(webhookError ? { sendError: webhookError } : {}),
-              ...(persistedDbMediaUrl ? { mediaUrl: persistedDbMediaUrl } : {}),
-              ...cleanedCustomMeta,
-              ...persistentStorageMeta,
-            },
-          };
-
-          const { error: insertErr } = await supabase.from('messages').insert(insertPayload);
-          if (insertErr) {
-            dbPersistError = insertErr.message || 'Erro ao persistir mensagem no banco.';
-            console.warn('Erro ao inserir mensagem no Supabase:', insertErr.message);
-          }
-
-          await supabase
-            .from('conversations')
+          const { error: updateErr } = await supabase
+            .from('messages')
             .update({
-              status: 'human',
-              unread_count: 0,
-              last_message_text: msgContent,
-              last_message_at: nowIso,
-              updated_at: nowIso,
+              status: finalStatus,
+              metadata: updatedMetadata,
             })
-            .eq('id', convId)
-            .eq('account_id', resolvedAccountId);
+            .eq('id', messageUuid)
+            .eq('account_id', resolvedAccountId)
+            .not('status', 'in', '("delivered","read")');
+          if (updateErr) {
+            dbPersistError = updateErr.message || 'Erro ao atualizar status da mensagem no banco.';
+            console.warn('Erro ao atualizar mensagem no Supabase:', updateErr.message);
+          }
         } catch (err: any) {
-          dbPersistError = err?.message || 'Erro ao gravar mensagem no Supabase.';
-          console.error('Erro ao gravar mensagem no Supabase:', err);
+          dbPersistError = err?.message || 'Erro ao atualizar mensagem no Supabase.';
+          console.error('Erro ao atualizar mensagem no Supabase:', err);
         }
       }
 

@@ -2,7 +2,7 @@ import React, { useState, useRef, useEffect, useCallback } from 'react';
 import {
   ArrowLeft,
   Search,
-  Video,
+  Phone,
   PanelRight,
   MoreVertical,
   Smile,
@@ -1430,7 +1430,7 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                 onClick={onBackToConversations}
                 className={`p-1.5 rounded-full items-center justify-center transition-colors shrink-0 ${
                   darkMode ? 'hover:bg-[#374248] text-[#aebac1]' : 'hover:bg-[#e9edef] text-[#54656f]'
-                } ${isMobileMode ? 'flex' : 'flex md:hidden'}`}
+                } ${isMobileMode ? 'flex' : 'flex xl:hidden'}`}
                 title="Voltar para conversas"
               >
                 <ArrowLeft className="w-5 h-5" />
@@ -1619,17 +1619,17 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
                 )}
               </div>
 
-              {/* Botão de Chamada de Vídeo (com dropdown arrow como no WhatsApp Business) */}
+              {/* Botão de Chamada de Voz */}
               <button
                 id="btn-chat-video-call"
                 onClick={handleSendCallLink}
-                className={`p-1.5 rounded-full transition-colors hidden sm:flex items-center gap-0.5 cursor-pointer ${
+                className={`p-1.5 rounded-full transition-colors hidden sm:flex items-center justify-center cursor-pointer ${
                   darkMode ? 'text-[#aebac1] hover:bg-[#374248]' : 'text-[#54656f] hover:bg-[#e9edef]'
                 }`}
-                title="Chamada de vídeo / Enviar link de chamada"
+                title="Chamada de voz / Enviar link de chamada"
+                aria-label="Chamada de voz"
               >
-                <Video className="w-5 h-5" />
-                <ChevronDown className="w-3 h-3 opacity-60" />
+                <Phone className="w-5 h-5" />
               </button>
 
               {/* Botão de Pesquisar no Chat */}
@@ -1647,28 +1647,6 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
               >
                 <Search className="w-5 h-5" />
               </button>
-
-              {/* Botão de Arquivar / Desarquivar conversa diretamente no Chat (somente desktop, no mobile fica no menu 3 pontos) */}
-              {onToggleArchive && (
-                <button
-                  id="btn-chat-archive-header"
-                  onClick={() => onToggleArchive(conversation.id)}
-                  className={`p-1.5 rounded-full transition-colors cursor-pointer hidden sm:flex ${
-                    conversation.isArchived
-                      ? 'text-[#00a884] bg-[#00a884]/15 hover:bg-[#00a884]/25'
-                      : darkMode
-                      ? 'text-[#aebac1] hover:bg-[#374248]'
-                      : 'text-[#54656f] hover:bg-[#e9edef]'
-                  }`}
-                  title={conversation.isArchived ? 'Desarquivar conversa' : 'Arquivar conversa'}
-                >
-                  {conversation.isArchived ? (
-                    <ArchiveRestore className="w-5 h-5 text-[#00a884]" />
-                  ) : (
-                    <Archive className="w-5 h-5" />
-                  )}
-                </button>
-              )}
 
               {/* Botão para abrir o Painel CRM / Informações (somente desktop, no mobile usa-se o link 'Ver CRM' no topo) */}
               <button

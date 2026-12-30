@@ -485,20 +485,23 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
     return () => window.removeEventListener('message', handleMessage);
   }, []);
 
-  // Auto-detect small screens for responsive mobile navigation
-  const [isSmallScreen, setIsSmallScreen] = useState(() => {
-    return typeof window !== 'undefined' ? window.innerWidth < 768 : false;
+  // Auto-detect viewport size: phone (<768px), tablet (768-1279px), desktop (>=1280px)
+  const [viewportWidth, setViewportWidth] = useState(() => {
+    return typeof window !== 'undefined' ? window.innerWidth : 1280;
   });
 
   useEffect(() => {
     const handleResize = () => {
-      setIsSmallScreen(window.innerWidth < 768);
+      setViewportWidth(window.innerWidth);
     };
     window.addEventListener('resize', handleResize);
     return () => window.removeEventListener('resize', handleResize);
   }, []);
 
+  const isSmallScreen = viewportWidth < 1280;
+  const isPhoneScreen = viewportWidth < 768;
   const isMobile = isMobileMode || isSmallScreen;
+  const showBottomNav = isMobileMode || isPhoneScreen;
 
   const selectedConversation = conversations.find((c) => c.id === selectedId) || null;
   const currentMessages = selectedId && messages[selectedId] ? messages[selectedId] : [];
@@ -970,7 +973,7 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
       >
         {/* ChatsApp Web Left Navigation Rail (Dock bar from desktop screenshot) */}
         {!isMobileMode && (
-          <div className="hidden md:flex h-full">
+          <div className="hidden md:flex h-full shrink-0">
             <LeftNavRail
               activeTab={activeRailTab}
               onSelectTab={(tab) => {
@@ -1056,8 +1059,8 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
         {/* Left Sidebar: Conversations list / Conexões / Ferramentas / Settings */}
         <div
           className={`${
-            selectedId ? (isMobile ? 'hidden' : 'hidden md:flex') : 'flex'
-          } flex-col w-full md:w-[380px] lg:w-[430px] shrink-0 h-full`}
+            selectedId ? (isMobile ? 'hidden' : 'hidden xl:flex') : 'flex'
+          } flex-col flex-1 min-w-0 xl:flex-none xl:w-[380px] 2xl:w-[430px] xl:shrink-0 h-full`}
         >
           {activeRailTab === 'status' ? (
             <StatusSidebar
@@ -1188,7 +1191,7 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
         {/* Central Area: Chat History & Input */}
         <div
           className={`${
-            !selectedId ? (isMobile ? 'hidden' : 'hidden md:flex') : 'flex'
+            !selectedId ? (isMobile ? 'hidden' : 'hidden xl:flex') : 'flex'
           } flex-1 flex flex-col h-full min-w-0`}
         >
           {channelsCount === 0 && !hasDismissedOnboarding && !selectedId ? (
@@ -1274,7 +1277,7 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
             className={`${
               isMobile
                 ? 'absolute inset-0 z-50 bg-[#111b21] flex flex-col'
-                : 'w-full md:w-[360px] lg:w-[400px] shrink-0 h-full border-l z-30'
+                : 'w-full xl:w-[360px] 2xl:w-[400px] shrink-0 h-full border-l z-30'
             }`}
           >
             <RightPanel
@@ -1539,7 +1542,7 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
       )}
 
       {/* Mobile Fixed Bottom Navigation Bar (WhatsApp Business Style com 4 Destinos) */}
-      {isMobile && !selectedId && (
+      {showBottomNav && !selectedId && (
         <BottomNavBar
           activeTab={
             activeRailTab === 'connections' || activeRailTab === 'channels'

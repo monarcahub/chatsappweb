@@ -23,7 +23,10 @@ import {
   stripTemporaryMediaUrlMetadata,
   uploadMediaToStorage,
 } from '../src/services/mediaStorage';
-import { evaluateOutgoingWebhookResponse } from '../src/utils/outgoingWebhook';
+import {
+  buildOutgoingWebhookHeaders,
+  evaluateOutgoingWebhookResponse,
+} from '../src/utils/outgoingWebhook';
 import { AudioPlayer } from '../src/components/AudioPlayer';
 import { CRMDealDetailDrawer } from '../src/components/crm/CRMDealDetailDrawer';
 import { WhatsAppWindowSnapshot } from '../src/utils/whatsappWindow';
@@ -522,4 +525,17 @@ test('AudioPlayer suporta storageProvider S3 e oculta link externo para URLs ass
     />
   );
   assert.doesNotMatch(tempSignedHtml, /Abrir áudio original em nova aba/);
+});
+
+test('buildOutgoingWebhookHeaders inclui Authorization Bearer quando há token de sessão e omite quando vazio', () => {
+  assert.deepEqual(buildOutgoingWebhookHeaders('eyJhbGciOiJIUzI1NiJ9.token'), {
+    'Content-Type': 'application/json',
+    Authorization: 'Bearer eyJhbGciOiJIUzI1NiJ9.token',
+  });
+  assert.deepEqual(buildOutgoingWebhookHeaders('  '), {
+    'Content-Type': 'application/json',
+  });
+  assert.deepEqual(buildOutgoingWebhookHeaders(null), {
+    'Content-Type': 'application/json',
+  });
 });

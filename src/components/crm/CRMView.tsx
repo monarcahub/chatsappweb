@@ -995,7 +995,7 @@ export const CRMView: React.FC<CRMViewProps> = ({
     <div
       className={`flex-1 flex flex-col h-full min-w-0 overflow-hidden ${
         darkMode ? 'bg-[#0c1317] text-[#e9edef]' : 'bg-[#f0f2f5] text-[#111b21]'
-      } ${isMobile ? 'pb-16' : ''}`}
+      } ${isMobile ? 'pb-16 md:pb-0' : ''}`}
     >
       {/* Header */}
       <header

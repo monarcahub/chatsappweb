@@ -1274,7 +1274,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       )}
 
       {/* Conversation List */}
-      <div className={`flex-1 overflow-y-auto divide-y divide-transparent custom-scrollbar ${isMobileMode ? 'pb-20' : ''}`}>
+      <div className={`flex-1 overflow-y-auto divide-y divide-transparent custom-scrollbar ${isMobileMode ? 'pb-20 md:pb-0' : ''}`}>
         {/* Pasta com o título "Arquivadas" (Exibida com destaque no topo da lista quando há conversas arquivadas) */}
         {!isViewingArchived && archivedCount > 0 && (
           <div
