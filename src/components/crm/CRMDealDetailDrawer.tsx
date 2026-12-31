@@ -115,6 +115,8 @@ interface CRMDealDetailDrawerProps {
             error?: string;
             status?: string;
             messageId?: string;
+            pending?: boolean;
+            uncertain?: boolean;
           }
         | void
       >;
@@ -471,8 +473,12 @@ export const CRMDealDetailDrawer: React.FC<CRMDealDetailDrawerProps> = ({
       }
 
       audioRecorder.cancelRecording();
-      setQuickMsgFeedback('Áudio enviado');
-      setTimeout(() => setQuickMsgFeedback(null), 2200);
+      setQuickMsgFeedback(
+        res && res.uncertain
+          ? 'Envio em processamento. Aguardando confirmação do servidor.'
+          : 'Áudio enviado'
+      );
+      setTimeout(() => setQuickMsgFeedback(null), res && res.uncertain ? 4000 : 2200);
     } catch (err: any) {
       audioRecorder.setUploadError(err?.message || 'Erro ao enviar áudio.');
     }

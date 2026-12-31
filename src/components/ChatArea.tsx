@@ -107,6 +107,8 @@ interface ChatAreaProps {
             error?: string;
             status?: string;
             messageId?: string;
+            pending?: boolean;
+            uncertain?: boolean;
           }
         | void
       >;
@@ -819,7 +821,11 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     }
 
     setAudioPreviewModal(null);
-    showToast('Áudio enviado!');
+    showToast(
+      sendResult && typeof sendResult === 'object' && sendResult.uncertain
+        ? 'Envio em processamento. Aguardando confirmação do servidor.'
+        : 'Áudio enviado!'
+    );
   };
 
   const filteredQuickReplies = React.useMemo(() => {
@@ -1077,7 +1083,11 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     }
 
     audioRecorder.cancelRecording();
-    showToast('Áudio enviado!');
+    showToast(
+      sendResult && typeof sendResult === 'object' && sendResult.uncertain
+        ? 'Envio em processamento. Aguardando confirmação do servidor.'
+        : 'Áudio enviado!'
+    );
   };
 
   // Filter messages for in-chat search

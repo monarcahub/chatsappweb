@@ -182,6 +182,8 @@ interface CRMViewProps {
         error?: string;
         status?: string;
         messageId?: string;
+        pending?: boolean;
+        uncertain?: boolean;
       } | void>;
 }
 

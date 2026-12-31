@@ -26,6 +26,7 @@ import {
 import {
   buildOutgoingWebhookHeaders,
   buildPendingMessageInsertPayload,
+  evaluateOutgoingWebhookNetworkError,
   evaluateOutgoingWebhookResponse,
   normalizeChannelId,
 } from '../src/utils/outgoingWebhook';
@@ -335,12 +336,13 @@ test('CRMDealDetailDrawer reutiliza gravador de áudio, player compacto e respei
   assert.match(expiredHtml, /id="crm-quick-message-send"[^>]*disabled=""/);
 });
 
-test('evaluateOutgoingWebhookResponse mantém status sent ao receber wamid e trata HTTP 200 com ok:false como failed', () => {
+test('evaluateOutgoingWebhookResponse diferencia aceito (sent), rejeição explícita (failed) e falha incerta (pending)', () => {
   const withWamid = evaluateOutgoingWebhookResponse({
     httpOk: true,
     httpStatus: 200,
     body: { ok: true, wamid: 'wamid.HBgMNTUxMTk5OTk5MDAwMA==' },
   });
+  assert.equal(withWamid.outcome, 'accepted');
   assert.equal(withWamid.accepted, true);
   assert.equal(withWamid.status, 'sent');
   assert.equal(withWamid.wamid, 'wamid.HBgMNTUxMTk5OTk5MDAwMA==');
@@ -351,6 +353,7 @@ test('evaluateOutgoingWebhookResponse mantém status sent ao receber wamid e tra
     httpStatus: 200,
     body: { messages: [{ id: 'wamid.META123' }] },
   });
+  assert.equal(withMessagesArray.outcome, 'accepted');
   assert.equal(withMessagesArray.accepted, true);
   assert.equal(withMessagesArray.status, 'sent');
   assert.equal(withMessagesArray.wamid, 'wamid.META123');
@@ -360,19 +363,43 @@ test('evaluateOutgoingWebhookResponse mantém status sent ao receber wamid e tra
     httpStatus: 200,
     body: { ok: false, error: 'Número inválido no canal', wamid: 'wamid.SHOULD_IGNORE' },
   });
+  assert.equal(okFalse200.outcome, 'rejected');
   assert.equal(okFalse200.accepted, false);
   assert.equal(okFalse200.status, 'failed');
   assert.equal(okFalse200.wamid, '');
   assert.equal(okFalse200.error, 'Número inválido no canal');
 
-  const httpError = evaluateOutgoingWebhookResponse({
-    httpOk: false,
-    httpStatus: 502,
-    body: { message: 'Gateway timeout' },
-  });
-  assert.equal(httpError.accepted, false);
-  assert.equal(httpError.status, 'failed');
-  assert.equal(httpError.error, 'Gateway timeout');
+  for (const status of [400, 401, 403, 404, 405, 422]) {
+    const clientReject = evaluateOutgoingWebhookResponse({
+      httpOk: false,
+      httpStatus: status,
+      body: { error: `Erro ${status}` },
+    });
+    assert.equal(clientReject.outcome, 'rejected');
+    assert.equal(clientReject.accepted, false);
+    assert.equal(clientReject.status, 'failed');
+    assert.equal(clientReject.error, `Erro ${status}`);
+  }
+
+  for (const status of [408, 429, 500, 502, 504]) {
+    const uncertainResp = evaluateOutgoingWebhookResponse({
+      httpOk: false,
+      httpStatus: status,
+      body: { message: 'Gateway timeout' },
+    });
+    assert.equal(uncertainResp.outcome, 'uncertain');
+    assert.equal(uncertainResp.accepted, false);
+    assert.equal(uncertainResp.status, 'pending');
+    assert.equal(uncertainResp.wamid, '');
+    assert.equal(uncertainResp.error, 'Gateway timeout');
+  }
+
+  const netErr = evaluateOutgoingWebhookNetworkError(new Error('Failed to fetch'));
+  assert.equal(netErr.outcome, 'uncertain');
+  assert.equal(netErr.accepted, false);
+  assert.equal(netErr.status, 'pending');
+  assert.equal(netErr.wamid, '');
+  assert.equal(netErr.error, 'Failed to fetch');
 });
 
 test('mediaStorage: extrai referência persistente, detecta/remove URLs temporárias e suporta múltiplos provedores (S3 compatível)', async () => {

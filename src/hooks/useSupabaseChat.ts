@@ -45,8 +45,10 @@ import {
 import {
   buildOutgoingWebhookHeaders,
   buildPendingMessageInsertPayload,
+  evaluateOutgoingWebhookNetworkError,
   evaluateOutgoingWebhookResponse,
   normalizeChannelId,
+  OutgoingWebhookOutcome,
 } from '../utils/outgoingWebhook';
 
 const ARCHIVED_STORAGE_KEY = 'chatsapp_archived_conv_ids';
@@ -887,7 +889,14 @@ export function useSupabaseChat(
 
                 const matchIdx = findMatchingMessageIndex(formatted, entry.msg);
                 if (matchIdx >= 0) {
-                  formatted[matchIdx] = { ...formatted[matchIdx], ...entry.msg };
+                  formatted[matchIdx] = {
+                    ...formatted[matchIdx],
+                    ...entry.msg,
+                    metadata: {
+                      ...(formatted[matchIdx].metadata || {}),
+                      ...(entry.msg.metadata || {}),
+                    },
+                  };
                 } else {
                   formatted.push(entry.msg);
                 }
@@ -938,6 +947,8 @@ export function useSupabaseChat(
                     curr.reaction !== next.reaction ||
                     Boolean(curr.isStarred) !== Boolean(next.isStarred) ||
                     curr.metadata?.wamid !== next.metadata?.wamid ||
+                    curr.metadata?.audio_dispatch_state !== next.metadata?.audio_dispatch_state ||
+                    curr.metadata?.audio_dispatch_at !== next.metadata?.audio_dispatch_at ||
                     curr.metadata?.referral?.source_type !== next.metadata?.referral?.source_type ||
                     curr.metadata?.referral?.source_id !== next.metadata?.referral?.source_id
                   );
@@ -3572,8 +3583,11 @@ export function useSupabaseChat(
       }
 
       // 4. Disparo autenticado ao Webhook Oficial de Saída (Authorization: Bearer <access_token>)
+      //    Nunca sobrescreve messages.metadata após disparar o webhook — reserva/wamid/duração/confirmação pertencem ao backend.
+      const isAudioSend = msgType === 'audio';
+      let webhookOutcome: OutgoingWebhookOutcome = 'uncertain';
+      let webhookCalled = false;
       let resolvedWamid = '';
-      let webhookAccepted = false;
       let webhookError = '';
       const webhookMediaUrl =
         resolvedMediaUrl && !resolvedMediaUrl.startsWith('data:') && !resolvedMediaUrl.startsWith('blob:')
@@ -3595,33 +3609,33 @@ export function useSupabaseChat(
           }
           sessionAccessToken = activeSession?.access_token?.trim() || '';
           if (!sessionAccessToken) {
+            webhookOutcome = 'rejected';
             webhookError =
               'Sessão expirada ou não autenticada. Faça login novamente para enviar mensagens.';
           }
         }
 
         if (!isSupabaseConfigured || sessionAccessToken) {
-          const audioPayloadMeta =
-            msgType === 'audio'
-              ? {
-                  mime_type: customMetadata?.mimeType || customMetadata?.mime_type || null,
-                  file_name: customMetadata?.fileName || customMetadata?.file_name || null,
-                  file_size_bytes:
-                    typeof customMetadata?.sizeBytes === 'number'
-                      ? customMetadata.sizeBytes
-                      : typeof customMetadata?.fileSizeBytes === 'number'
-                      ? customMetadata.fileSizeBytes
-                      : null,
-                  duration_seconds:
-                    typeof customMetadata?.durationSeconds === 'number'
-                      ? customMetadata.durationSeconds
-                      : null,
-                  audio_duration: audioDurationLabel || null,
-                  storage_provider: storageRef?.provider || null,
-                  storage_bucket: storageRef?.bucket || null,
-                  storage_path: storageRef?.path || null,
-                }
-              : {};
+          const audioPayloadMeta = isAudioSend
+            ? {
+                mime_type: customMetadata?.mimeType || customMetadata?.mime_type || null,
+                file_name: customMetadata?.fileName || customMetadata?.file_name || null,
+                file_size_bytes:
+                  typeof customMetadata?.sizeBytes === 'number'
+                    ? customMetadata.sizeBytes
+                    : typeof customMetadata?.fileSizeBytes === 'number'
+                    ? customMetadata.fileSizeBytes
+                    : null,
+                duration_seconds:
+                  typeof customMetadata?.durationSeconds === 'number'
+                    ? customMetadata.durationSeconds
+                    : null,
+                audio_duration: audioDurationLabel || null,
+                storage_provider: storageRef?.provider || null,
+                storage_bucket: storageRef?.bucket || null,
+                storage_path: storageRef?.path || null,
+              }
+            : {};
 
           const payload = {
             webhookUrl: OUTGOING_WEBHOOK_URL,
@@ -3650,6 +3664,7 @@ export function useSupabaseChat(
             ...audioPayloadMeta,
           };
 
+          webhookCalled = true;
           try {
             const direct = await fetch(OUTGOING_WEBHOOK_URL, {
               method: 'POST',
@@ -3662,132 +3677,193 @@ export function useSupabaseChat(
               httpStatus: direct.status,
               body: webhookData,
             });
-            webhookAccepted = evaluation.accepted;
+            webhookOutcome = evaluation.outcome;
             resolvedWamid = evaluation.wamid;
             webhookError = evaluation.error;
           } catch (whErr: any) {
-            webhookError = whErr?.message || 'Falha de conexão com o webhook de saída.';
-            console.warn('[Webhook] Aviso ao enviar webhook de saída:', whErr);
+            const netEval = evaluateOutgoingWebhookNetworkError(whErr);
+            webhookOutcome = netEval.outcome;
+            webhookError = netEval.error;
+            console.warn('[Webhook] Comunicação incerta com o webhook de saída:', whErr);
           }
         }
       } catch (err: any) {
-        webhookError = err?.message || 'Erro ao enviar ao webhook de saída.';
+        if (webhookCalled) {
+          const netEval = evaluateOutgoingWebhookNetworkError(err);
+          webhookOutcome = netEval.outcome;
+          webhookError = netEval.error;
+        } else {
+          webhookOutcome = 'rejected';
+          webhookError = err?.message || 'Erro ao preparar envio ao webhook de saída.';
+        }
         console.warn('Aviso: envio ao webhook n8n retornou erro:', err);
       }
 
-      // Retorno de wamid apenas confirma aceitação (sent); delivered e read chegam via eventos oficiais
-      const finalStatus: Message['status'] = webhookAccepted ? 'sent' : 'failed';
-      const updatedMetadata: Record<string, any> = {
-        ...basePersistMetadata,
-        wamid: resolvedWamid || null,
-        metaMessageId: resolvedWamid || null,
-        webhookDelivered: webhookAccepted,
-        ...(webhookError ? { sendError: webhookError } : {}),
+      // 5. Reconciliação de estado sem sobrescrever messages.metadata nem marcar falhas incertas como failed.
+      //    Para áudio, após disparar o webhook, Realtime/Supabase é a fonte única de verdade (status, reserva, wamid e duração).
+      const STATUS_RANK: Record<string, number> = {
+        pending: 0,
+        failed: 1,
+        sent: 2,
+        delivered: 3,
+        read: 4,
       };
+      const nextLocalTargetStatus: Message['status'] | null =
+        webhookOutcome === 'rejected'
+          ? 'failed'
+          : webhookOutcome === 'accepted' && !isAudioSend
+          ? 'sent'
+          : null;
 
-      // 5. Atualiza o registro existente pelo message_id (sem criar duplicatas nem rebaixar delivered/read)
+      let effectiveLocalStatus: Message['status'] = 'pending';
       if (myEpoch === accountEpochRef.current) {
-        const updateSeq = ++mutationSeqRef.current;
         const msgEventMap = recentMsgEventsRef.current.get(convId);
         const existingLocal = msgEventMap?.get(messageUuid)?.msg || newMsg;
-        const keepAdvancedStatus =
-          existingLocal.status === 'delivered' || existingLocal.status === 'read';
-        const effectiveLocalStatus: Message['status'] = keepAdvancedStatus
-          ? existingLocal.status
-          : finalStatus;
-        const nextLocalMsg: Message = {
-          ...existingLocal,
-          status: effectiveLocalStatus,
-          metadata: {
-            ...existingLocal.metadata,
-            ...(resolvedWamid
-              ? { wamid: resolvedWamid, metaMessageId: resolvedWamid }
-              : {}),
-            webhookDelivered: webhookAccepted,
-            ...(webhookError ? { sendError: webhookError } : {}),
-          },
-        };
-        msgEventMap?.set(messageUuid, { msg: nextLocalMsg, seq: updateSeq, atMs: Date.now() });
+        const currentRank = STATUS_RANK[existingLocal.status] ?? 0;
+        const shouldAdvanceStatus =
+          nextLocalTargetStatus !== null &&
+          (nextLocalTargetStatus === 'failed'
+            ? currentRank < STATUS_RANK.sent
+            : (STATUS_RANK[nextLocalTargetStatus] ?? 0) > currentRank);
 
-        setMessages((prev) => {
-          const list = prev[convId] || [];
-          return {
-            ...prev,
-            [convId]: list.map((m) =>
-              m.id === messageUuid
-                ? {
-                    ...m,
-                    status:
-                      m.status === 'delivered' || m.status === 'read' ? m.status : finalStatus,
-                    metadata: {
-                      ...m.metadata,
-                      ...(resolvedWamid
-                        ? { wamid: resolvedWamid, metaMessageId: resolvedWamid }
-                        : {}),
-                      webhookDelivered: webhookAccepted,
-                      ...(webhookError ? { sendError: webhookError } : {}),
-                    },
-                  }
-                : m
-            ),
+        effectiveLocalStatus =
+          shouldAdvanceStatus && nextLocalTargetStatus
+            ? nextLocalTargetStatus
+            : existingLocal.status;
+
+        // Só atualiza o cache local se houver mudança real de status ou erro antes da chamada ao webhook;
+        // preserva integralmente metadados já gravados pelo backend (audio_dispatch_*, wamid, duração).
+        if (shouldAdvanceStatus) {
+          const updateSeq = ++mutationSeqRef.current;
+          const nextLocalMsg: Message = {
+            ...existingLocal,
+            status: effectiveLocalStatus,
+            metadata: {
+              ...existingLocal.metadata,
+              ...(resolvedWamid && !existingLocal.metadata?.wamid
+                ? { wamid: resolvedWamid, metaMessageId: resolvedWamid }
+                : {}),
+              ...(webhookError && nextLocalTargetStatus === 'failed'
+                ? { sendError: webhookError }
+                : {}),
+            },
           };
-        });
-        setConversations((prev) =>
-          prev.map((c) =>
-            c.id === convId && c.lastMessage?.senderType === 'agent'
-              ? {
-                  ...c,
-                  lastMessage: {
-                    ...c.lastMessage,
-                    status:
-                      c.lastMessage.status === 'delivered' || c.lastMessage.status === 'read'
-                        ? c.lastMessage.status
-                        : finalStatus,
-                  },
-                }
-              : c
-          )
-        );
-      }
+          msgEventMap?.set(messageUuid, { msg: nextLocalMsg, seq: updateSeq, atMs: Date.now() });
 
-      if (isSupabaseConfigured && pendingRowReady) {
-        try {
-          const { error: updateErr } = await supabase
-            .from('messages')
-            .update({
-              status: finalStatus,
-              metadata: updatedMetadata,
+          setMessages((prev) => {
+            const list = prev[convId] || [];
+            return {
+              ...prev,
+              [convId]: list.map((m) => {
+                if (m.id !== messageUuid) return m;
+                const mRank = STATUS_RANK[m.status] ?? 0;
+                const canUpdateM =
+                  nextLocalTargetStatus === 'failed'
+                    ? mRank < STATUS_RANK.sent
+                    : (STATUS_RANK[nextLocalTargetStatus] ?? 0) > mRank;
+                if (!canUpdateM) return m;
+                return {
+                  ...m,
+                  status: nextLocalTargetStatus,
+                  metadata: {
+                    ...m.metadata,
+                    ...(resolvedWamid && !m.metadata?.wamid
+                      ? { wamid: resolvedWamid, metaMessageId: resolvedWamid }
+                      : {}),
+                    ...(webhookError && nextLocalTargetStatus === 'failed'
+                      ? { sendError: webhookError }
+                      : {}),
+                  },
+                };
+              }),
+            };
+          });
+          setConversations((prev) =>
+            prev.map((c) => {
+              if (c.id !== convId || c.lastMessage?.senderType !== 'agent') return c;
+              const cRank = STATUS_RANK[c.lastMessage.status] ?? 0;
+              const canUpdateC =
+                nextLocalTargetStatus === 'failed'
+                  ? cRank < STATUS_RANK.sent
+                  : (STATUS_RANK[nextLocalTargetStatus] ?? 0) > cRank;
+              if (!canUpdateC) return c;
+              return {
+                ...c,
+                lastMessage: {
+                  ...c.lastMessage,
+                  status: nextLocalTargetStatus,
+                },
+              };
             })
-            .eq('id', messageUuid)
-            .eq('account_id', resolvedAccountId)
-            .not('status', 'in', '("delivered","read")');
-          if (updateErr) {
-            dbPersistError = updateErr.message || 'Erro ao atualizar status da mensagem no banco.';
-            console.warn('Erro ao atualizar mensagem no Supabase:', updateErr.message);
-          }
-        } catch (err: any) {
-          dbPersistError = err?.message || 'Erro ao atualizar mensagem no Supabase.';
-          console.error('Erro ao atualizar mensagem no Supabase:', err);
+          );
         }
       }
 
-      if (finalStatus === 'failed') {
+      // 6. Atualização de status no banco (somente coluna status, NUNCA metadata):
+      //    - Áudio após disparo ao webhook: NÃO atualiza o registro no Supabase (controle exclusivo do backend + Realtime).
+      //    - Falha incerta (timeout/rede/5xx): NÃO marca como failed e NÃO faz reenvio automático.
+      //    - Rejeição antes do webhook (ex.: sem sessão JWT): pode marcar apenas status='failed'.
+      const shouldUpdateDbStatus =
+        isSupabaseConfigured &&
+        pendingRowReady &&
+        nextLocalTargetStatus !== null &&
+        (!isAudioSend || !webhookCalled);
+
+      if (shouldUpdateDbStatus && nextLocalTargetStatus) {
+        try {
+          let updateQuery = supabase
+            .from('messages')
+            .update({ status: nextLocalTargetStatus })
+            .eq('id', messageUuid)
+            .eq('account_id', resolvedAccountId);
+
+          if (nextLocalTargetStatus === 'failed') {
+            updateQuery = updateQuery.eq('status', 'pending');
+          } else {
+            updateQuery = updateQuery.not('status', 'in', '("delivered","read")');
+          }
+
+          const { error: updateErr } = await updateQuery;
+          if (updateErr) {
+            dbPersistError = updateErr.message || 'Erro ao atualizar status da mensagem no banco.';
+            console.warn('Erro ao atualizar status da mensagem no Supabase:', updateErr.message);
+          }
+        } catch (err: any) {
+          dbPersistError = err?.message || 'Erro ao atualizar status da mensagem no Supabase.';
+          console.error('Erro ao atualizar status da mensagem no Supabase:', err);
+        }
+      }
+
+      if (webhookOutcome === 'rejected') {
         return {
           ok: false,
           status: 'failed',
+          uncertain: false,
           messageId: messageUuid,
           error: webhookError || 'Não foi possível enviar a mensagem pelo canal.',
+        };
+      }
+      if (webhookOutcome === 'uncertain') {
+        return {
+          ok: true,
+          pending: true,
+          uncertain: true,
+          status: effectiveLocalStatus,
+          messageId: messageUuid,
+          error:
+            webhookError ||
+            'Envio em processamento. Aguarde a confirmação do servidor antes de reenviar.',
         };
       }
       if (dbPersistError) {
         return {
           ok: false,
-          status: finalStatus,
+          status: effectiveLocalStatus,
           messageId: messageUuid,
           error: dbPersistError,
         };
       }
-      return { ok: true, status: finalStatus, messageId: messageUuid };
+      return { ok: true, status: effectiveLocalStatus, messageId: messageUuid };
     },
     [
       currentAccountId,

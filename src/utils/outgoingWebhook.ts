@@ -1,9 +1,16 @@
+export type OutgoingWebhookOutcome = 'accepted' | 'rejected' | 'uncertain';
+
 export interface OutgoingWebhookEvaluation {
+  outcome: OutgoingWebhookOutcome;
   accepted: boolean;
   wamid: string;
   error: string;
-  /** Retorno de wamid pela API oficial confirma aceitação (sent), nunca entrega (delivered). */
-  status: 'sent' | 'failed';
+  /**
+   * - HTTP 2xx sem ok:false -> accepted (sent; delivered/read via eventos oficiais)
+   * - Rejeição explícita (4xx definitivo ou HTTP 200 com ok:false) -> rejected (failed)
+   * - Timeout, erro de rede ou 408/429/5xx -> uncertain (mantém pending sem marcar failed)
+   */
+  status: 'sent' | 'failed' | 'pending';
 }
 
 function extractWamidFromPayload(data: any): string {
@@ -41,12 +48,14 @@ function extractErrorMessage(data: any, fallback: string): string {
   return fallback;
 }
 
+const DEFINITE_REJECT_HTTP_STATUSES = new Set([400, 401, 403, 404, 405, 422]);
+
 /**
  * Avalia a resposta do webhook de saída:
- * - HTTP fora de 2xx -> falha (`failed`)
- * - HTTP 200/2xx com `{ ok: false }` -> falha (`failed`)
- * - Sucesso com ou sem `wamid` -> `sent` (o retorno de `wamid` apenas registra o ID;
- *   `delivered` e `read` chegam exclusivamente pelos eventos oficiais de status)
+ * - HTTP 2xx com `{ ok: false }` -> falha explícita (`rejected` / `failed`)
+ * - HTTP 400/401/403/404/405/422 -> falha explícita (`rejected` / `failed`)
+ * - Timeout, HTTP 408/429/5xx ou status indeterminado -> resultado incerto (`uncertain` / `pending`)
+ * - HTTP 2xx sem `ok: false` -> aceito (`accepted` / `sent`; `delivered` e `read` chegam exclusivamente pelos eventos oficiais de status)
  */
 export function evaluateOutgoingWebhookResponse(params: {
   httpOk: boolean;
@@ -56,19 +65,46 @@ export function evaluateOutgoingWebhookResponse(params: {
   const { httpOk, httpStatus, body } = params;
 
   if (!httpOk) {
-    const fallback = httpStatus
-      ? `Webhook retornou HTTP ${httpStatus}.`
-      : 'Webhook retornou falha no envio.';
+    if (body && typeof body === 'object' && body.ok === false) {
+      return {
+        outcome: 'rejected',
+        accepted: false,
+        wamid: '',
+        error: extractErrorMessage(
+          body,
+          httpStatus
+            ? `Webhook retornou falha (HTTP ${httpStatus}).`
+            : 'Webhook retornou falha no envio.'
+        ),
+        status: 'failed',
+      };
+    }
+
+    if (typeof httpStatus === 'number' && DEFINITE_REJECT_HTTP_STATUSES.has(httpStatus)) {
+      return {
+        outcome: 'rejected',
+        accepted: false,
+        wamid: '',
+        error: extractErrorMessage(body, `Webhook rejeitou a requisição (HTTP ${httpStatus}).`),
+        status: 'failed',
+      };
+    }
+
+    const uncertainFallback = httpStatus
+      ? `Resultado do envio incerto (HTTP ${httpStatus}). Aguarde a confirmação do servidor.`
+      : 'Resultado do envio incerto. Aguarde a confirmação do servidor.';
     return {
+      outcome: 'uncertain',
       accepted: false,
       wamid: '',
-      error: extractErrorMessage(body, fallback),
-      status: 'failed',
+      error: extractErrorMessage(body, uncertainFallback),
+      status: 'pending',
     };
   }
 
   if (body && typeof body === 'object' && body.ok === false) {
     return {
+      outcome: 'rejected',
       accepted: false,
       wamid: '',
       error: extractErrorMessage(
@@ -80,10 +116,31 @@ export function evaluateOutgoingWebhookResponse(params: {
   }
 
   return {
+    outcome: 'accepted',
     accepted: true,
     wamid: extractWamidFromPayload(body),
     error: '',
     status: 'sent',
+  };
+}
+
+/**
+ * Classifica falhas de comunicação (timeout, queda de rede, abort) como resultado incerto,
+ * evitando marcar como `failed` um envio que pode já ter sido processado pelo backend.
+ */
+export function evaluateOutgoingWebhookNetworkError(err: unknown): OutgoingWebhookEvaluation {
+  const rawMessage =
+    err && typeof err === 'object' && 'message' in err && typeof (err as any).message === 'string'
+      ? (err as any).message.trim()
+      : '';
+  return {
+    outcome: 'uncertain',
+    accepted: false,
+    wamid: '',
+    error:
+      rawMessage ||
+      'Comunicação interrompida com o webhook. Aguarde a confirmação do servidor antes de reenviar.',
+    status: 'pending',
   };
 }
 
