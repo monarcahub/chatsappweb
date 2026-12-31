@@ -4,8 +4,12 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import {
   WHATSAPP_24H_WINDOW_MS,
+  WHATSAPP_WINDOW_CACHE_TTL_MS,
   WHATSAPP_WINDOW_EXPIRED_MESSAGE,
+  WHATSAPP_WINDOW_NON_APPLICABLE_TTL_MS,
+  WHATSAPP_WINDOW_UNKNOWN_RETRY_TTL_MS,
   WhatsAppWindowSnapshot,
+  areWindowSnapshotsEqual,
   calculateWhatsAppWindowState,
   classifyWhatsAppChannel,
   extractOriginalInteractionTimestampMs,
@@ -15,6 +19,7 @@ import {
   isEligibleWindowInteraction,
   isMetaApprovedTemplateSend,
   isMetaOfficialWhatsAppChannel,
+  isWindowSnapshotCacheValid,
   parseMetaTimestampMs,
 } from '../src/utils/whatsappWindow';
 import { ChatArea } from '../src/components/ChatArea';
@@ -662,4 +667,150 @@ test('ChatArea exibe indicador colorido, bloqueia mensagens (mas NÃO chamadas) 
   );
   assert.doesNotMatch(igHtml, /id="whatsapp-24h-window-badge"/);
   assert.doesNotMatch(igHtml, /id="whatsapp-window-expired-banner"/);
+});
+
+test('isWindowSnapshotCacheValid reutiliza cache guiado por expires_at/server_now e sempre revalida forSend em canal oficial', () => {
+  const nowMs = Date.UTC(2026, 11, 31, 10, 0, 0);
+  const openOfficial: WhatsAppWindowSnapshot = {
+    channelClassification: 'meta_official',
+    isApplicable: true,
+    lastInteractionAtMs: nowMs - 2 * 60 * 60 * 1000,
+    expiresAtMs: nowMs + 22 * 60 * 60 * 1000,
+    serverNowOffsetMs: 0,
+    source: 'rpc',
+    checkedAtMs: nowMs - 30_000,
+    seq: 1,
+    accountId: 'acc-1',
+    channelId: 'ch-1',
+  };
+
+  // Exibição: válido dentro do TTL quando longe da expiração
+  assert.equal(isWindowSnapshotCacheValid(openOfficial, { forSend: false, nowMs }), true);
+  // Envio em canal oficial: SEMPRE exige validação definitiva no servidor
+  assert.equal(isWindowSnapshotCacheValid(openOfficial, { forSend: true, nowMs }), false);
+  // Exibição após TTL expirado: revalida
+  assert.equal(
+    isWindowSnapshotCacheValid(
+      { ...openOfficial, checkedAtMs: nowMs - WHATSAPP_WINDOW_CACHE_TTL_MS - 1 },
+      { forSend: false, nowMs }
+    ),
+    false
+  );
+  // Exibição quando falta < 60s para expirar: permite revalidação
+  assert.equal(
+    isWindowSnapshotCacheValid(
+      { ...openOfficial, expiresAtMs: nowMs + 30_000 },
+      { forSend: false, nowMs }
+    ),
+    false
+  );
+  // Expirada validada por RPC: mantém cacheada até Realtime trazer nova interação ou TTL vencer
+  assert.equal(
+    isWindowSnapshotCacheValid(
+      {
+        ...openOfficial,
+        lastInteractionAtMs: nowMs - 25 * 60 * 60 * 1000,
+        expiresAtMs: nowMs - 60 * 60 * 1000,
+      },
+      { forSend: false, nowMs }
+    ),
+    true
+  );
+  // Fonte memory nunca é considerada definitiva
+  assert.equal(
+    isWindowSnapshotCacheValid({ ...openOfficial, source: 'memory' }, { forSend: false, nowMs }),
+    false
+  );
+
+  // Não-aplicável: cache mais longo para exibição e envio
+  const nonOfficial: WhatsAppWindowSnapshot = {
+    ...openOfficial,
+    channelClassification: 'non_official',
+    isApplicable: false,
+    lastInteractionAtMs: null,
+    expiresAtMs: null,
+    checkedAtMs: nowMs - 5 * 60 * 1000,
+  };
+  assert.equal(isWindowSnapshotCacheValid(nonOfficial, { forSend: false, nowMs }), true);
+  assert.equal(isWindowSnapshotCacheValid(nonOfficial, { forSend: true, nowMs }), true);
+  assert.equal(
+    isWindowSnapshotCacheValid(
+      { ...nonOfficial, checkedAtMs: nowMs - WHATSAPP_WINDOW_NON_APPLICABLE_TTL_MS - 1 },
+      { forSend: false, nowMs }
+    ),
+    false
+  );
+
+  // Unknown: TTL curto de retry para exibição e bloqueia cache para envio
+  const unknownSnap: WhatsAppWindowSnapshot = {
+    ...openOfficial,
+    channelClassification: 'unknown',
+    isApplicable: false,
+    checkedAtMs: nowMs - 5_000,
+  };
+  assert.equal(isWindowSnapshotCacheValid(unknownSnap, { forSend: false, nowMs }), true);
+  assert.equal(isWindowSnapshotCacheValid(unknownSnap, { forSend: true, nowMs }), false);
+  assert.equal(
+    isWindowSnapshotCacheValid(
+      { ...unknownSnap, checkedAtMs: nowMs - WHATSAPP_WINDOW_UNKNOWN_RETRY_TTL_MS - 1 },
+      { forSend: false, nowMs }
+    ),
+    false
+  );
+
+  // Comparação de igualdade evita re-renders desnecessários quando seq/checkedAtMs mudam
+  assert.equal(
+    areWindowSnapshotsEqual(openOfficial, { ...openOfficial, checkedAtMs: nowMs, seq: 99 }),
+    true
+  );
+  assert.equal(
+    areWindowSnapshotsEqual(openOfficial, { ...openOfficial, expiresAtMs: nowMs + 1000 }),
+    false
+  );
+});
+
+test('ChatArea exibe botão de carregar mensagens anteriores sob demanda apenas quando hasMoreMessages=true', () => {
+  const nowMs = Date.UTC(2026, 11, 31, 10, 0, 0);
+  const metaChannel: ChannelSummary = {
+    id: 'ch-meta',
+    name: 'WhatsApp Oficial',
+    type: 'whatsapp',
+    config: { api_type: 'meta_official', phone_number_id: '123456' },
+  };
+  const withMoreHtml = renderToStaticMarkup(
+    <ChatArea
+      conversation={makeConversation(metaChannel, 'human')}
+      messages={[]}
+      connectedChannels={[metaChannel]}
+      currentTimeMs={nowMs}
+      hasMoreMessages={true}
+      onLoadOlderMessages={() => {}}
+      onSendMessage={() => {}}
+      onToggleRightPanel={() => {}}
+      isRightPanelOpen={false}
+      onBackToConversations={() => {}}
+      onUpdateStatus={() => {}}
+      darkMode={true}
+    />
+  );
+  assert.match(withMoreHtml, /id="btn-load-older-messages"/);
+  assert.match(withMoreHtml, /Carregar mensagens anteriores/);
+
+  const noMoreHtml = renderToStaticMarkup(
+    <ChatArea
+      conversation={makeConversation(metaChannel, 'human')}
+      messages={[]}
+      connectedChannels={[metaChannel]}
+      currentTimeMs={nowMs}
+      hasMoreMessages={false}
+      onLoadOlderMessages={() => {}}
+      onSendMessage={() => {}}
+      onToggleRightPanel={() => {}}
+      isRightPanelOpen={false}
+      onBackToConversations={() => {}}
+      onUpdateStatus={() => {}}
+      darkMode={true}
+    />
+  );
+  assert.doesNotMatch(noMoreHtml, /id="btn-load-older-messages"/);
 });

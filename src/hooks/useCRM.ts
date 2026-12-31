@@ -212,6 +212,8 @@ export function useCRM({
   selectedPipelineIdRef.current = selectedPipelineId;
   const epochRef = useRef<number>(0);
   const realtimeReloadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const connectedChannelsRef = useRef<ChannelSummary[]>(connectedChannels);
+  connectedChannelsRef.current = connectedChannels;
 
   const bumpSyncVersion = useCallback(() => {
     setSyncVersion((prev) => prev + 1);
@@ -281,55 +283,59 @@ export function useCRM({
         { id: string; status: CRMDeal['conversationStatus']; channelId?: string | null }
       >();
 
-      // Batch fetch contacts cleanly (never contacts.whatsapp_phone)
-      for (let i = 0; i < contactIds.length; i += 200) {
-        const chunk = contactIds.slice(i, i + 200);
-        const { data: cRows } = await supabase
-          .from('contacts')
-          .select('id, account_id, name, phone, email, instagram_username, avatar_url')
-          .in('id', chunk);
-
-        if (Array.isArray(cRows)) {
-          for (const c of cRows) {
-            contactsMap.set(String(c.id), {
-              id: String(c.id),
-              accountId: String(c.account_id),
-              name: String(c.name || 'Contato'),
-              phone: c.phone ?? undefined,
-              email: c.email ?? undefined,
-              instagramUsername: c.instagram_username ?? undefined,
-              avatarUrl: c.avatar_url ?? undefined,
-            });
-          }
-        }
-      }
-
-      // Batch fetch linked conversations cleanly
-      for (let i = 0; i < conversationIds.length; i += 200) {
-        const chunk = conversationIds.slice(i, i + 200);
-        const { data: convRows } = await supabase
-          .from('conversations')
-          .select('id, status, channel_id')
-          .in('id', chunk);
-
-        if (Array.isArray(convRows)) {
-          for (const cv of convRows) {
-            const st = String(cv.status || 'ai').toLowerCase();
-            conversationsMap.set(String(cv.id), {
-              id: String(cv.id),
-              status: st === 'human' ? 'human' : st === 'closed' ? 'closed' : 'ai',
-              channelId: cv.channel_id ? String(cv.channel_id) : null,
-            });
-          }
-        }
-      }
-
-      // Batch fetch latest customer-origin message preview per linked conversation (RLS + account_id scoped)
-      const lastCustomerMsgMap = new Map<string, CRMCustomerMessagePreview>();
       const dealAccountIds = Array.from(
         new Set(rawDeals.map((d) => d.accountId).filter((id) => UUID_REGEX.test(id)))
       );
-      if (conversationIds.length > 0 && dealAccountIds.length > 0) {
+
+      // Busca contatos, conversas e prévias em paralelo para reduzir latência de abertura do CRM
+      const fetchContactsPromise = (async () => {
+        for (let i = 0; i < contactIds.length; i += 200) {
+          const chunk = contactIds.slice(i, i + 200);
+          const { data: cRows } = await supabase
+            .from('contacts')
+            .select('id, account_id, name, phone, email, instagram_username, avatar_url')
+            .in('id', chunk);
+
+          if (Array.isArray(cRows)) {
+            for (const c of cRows) {
+              contactsMap.set(String(c.id), {
+                id: String(c.id),
+                accountId: String(c.account_id),
+                name: String(c.name || 'Contato'),
+                phone: c.phone ?? undefined,
+                email: c.email ?? undefined,
+                instagramUsername: c.instagram_username ?? undefined,
+                avatarUrl: c.avatar_url ?? undefined,
+              });
+            }
+          }
+        }
+      })();
+
+      const fetchConversationsPromise = (async () => {
+        for (let i = 0; i < conversationIds.length; i += 200) {
+          const chunk = conversationIds.slice(i, i + 200);
+          const { data: convRows } = await supabase
+            .from('conversations')
+            .select('id, status, channel_id')
+            .in('id', chunk);
+
+          if (Array.isArray(convRows)) {
+            for (const cv of convRows) {
+              const st = String(cv.status || 'ai').toLowerCase();
+              conversationsMap.set(String(cv.id), {
+                id: String(cv.id),
+                status: st === 'human' ? 'human' : st === 'closed' ? 'closed' : 'ai',
+                channelId: cv.channel_id ? String(cv.channel_id) : null,
+              });
+            }
+          }
+        }
+      })();
+
+      const lastCustomerMsgMap = new Map<string, CRMCustomerMessagePreview>();
+      const fetchPreviewsPromise = (async () => {
+        if (conversationIds.length === 0 || dealAccountIds.length === 0) return;
         for (let i = 0; i < conversationIds.length; i += 80) {
           const chunk = conversationIds.slice(i, i + 80);
           try {
@@ -340,7 +346,7 @@ export function useCRM({
               .in('conversation_id', chunk)
               .in('sender_type', ['customer', 'contact', 'client', 'lead'])
               .order('created_at', { ascending: false })
-              .limit(Math.min(chunk.length * 6, 480));
+              .limit(Math.min(chunk.length * 4, 320));
 
             if (Array.isArray(msgRows)) {
               for (const m of msgRows as any[]) {
@@ -360,7 +366,9 @@ export function useCRM({
             // Preview is best-effort; never block CRM loading if messages query fails
           }
         }
-      }
+      })();
+
+      await Promise.all([fetchContactsPromise, fetchConversationsPromise, fetchPreviewsPromise]);
 
       return rawDeals.map((deal) => {
         const contact = contactsMap.get(deal.contactId) || null;
@@ -416,13 +424,39 @@ export function useCRM({
         await ensureSupabaseConfig();
         if (!isSupabaseConfigured || myEpoch !== epochRef.current) return;
 
-        // 1. Load account_users (human agents + current user's roles per account)
-        const { data: auRows } = await supabase
-          .from('account_users')
-          .select('id, account_id, user_id, name, email, role, is_ai_agent')
-          .in('account_id', targetReadAccountIds);
+        // 1. Carrega account_users, canais (se não já em cache) e funis em paralelo
+        const externalChannels = connectedChannelsRef.current || [];
+        const hasExternalChannelsForScope =
+          externalChannels.length > 0 &&
+          targetReadAccountIds.every((accId) =>
+            externalChannels.some((ch) => !ch.account_id || String(ch.account_id) === accId)
+          );
+
+        const [auRes, chRes, pRes] = await Promise.all([
+          supabase
+            .from('account_users')
+            .select('id, account_id, user_id, name, email, role, is_ai_agent')
+            .in('account_id', targetReadAccountIds),
+          hasExternalChannelsForScope
+            ? Promise.resolve({ data: externalChannels as any[] })
+            : supabase
+                .from('channels')
+                .select('id, account_id, name, type, is_active, config')
+                .in('account_id', targetReadAccountIds),
+          supabase
+            .from('crm_pipelines')
+            .select('id, account_id, name, is_default, is_active, created_at, updated_at')
+            .in('account_id', targetReadAccountIds)
+            .order('is_default', { ascending: false })
+            .order('created_at', { ascending: true }),
+        ]);
 
         if (myEpoch !== epochRef.current) return;
+
+        const auRows = auRes.data;
+        const chRows = chRes.data;
+        const pRows = pRes.data;
+        const pError = (pRes as any).error;
 
         const nextRoles: Record<string, AccountUserRole> = {};
         const nextAgents: CRMAgentOption[] = [];
@@ -447,27 +481,11 @@ export function useCRM({
         setRolesByAccount((prev) => ({ ...prev, ...nextRoles }));
         setAgents(nextAgents);
 
-        // 2. Load channels for target accounts
-        const { data: chRows } = await supabase
-          .from('channels')
-          .select('id, account_id, name, type, is_active, config')
-          .in('account_id', targetReadAccountIds);
-
-        if (myEpoch !== epochRef.current) return;
         const resolvedChannels: ChannelSummary[] = Array.isArray(chRows)
           ? (chRows as ChannelSummary[])
-          : connectedChannels;
+          : externalChannels;
         setChannels(resolvedChannels);
 
-        // 3. Load crm_pipelines
-        const { data: pRows, error: pError } = await supabase
-          .from('crm_pipelines')
-          .select('id, account_id, name, is_default, is_active, created_at, updated_at')
-          .in('account_id', targetReadAccountIds)
-          .order('is_default', { ascending: false })
-          .order('created_at', { ascending: true });
-
-        if (myEpoch !== epochRef.current) return;
         if (pError) {
           throw new Error(pError.message || 'Erro ao carregar funis de vendas.');
         }
@@ -562,7 +580,6 @@ export function useCRM({
       userId,
       targetReadAccountIds,
       selectedPipelineId,
-      connectedChannels,
       hydrateDeals,
     ]
   );
@@ -1334,13 +1351,15 @@ export function useCRM({
           .select('*')
           .eq('account_id', accountId)
           .eq('deal_id', dealId)
-          .order('created_at', { ascending: false }),
+          .order('created_at', { ascending: false })
+          .limit(100),
         supabase
           .from('crm_stage_history')
           .select('*')
           .eq('account_id', accountId)
           .eq('deal_id', dealId)
-          .order('created_at', { ascending: false }),
+          .order('created_at', { ascending: false })
+          .limit(100),
       ]);
 
       const stagesById = new Map<string, CRMStageItem>(

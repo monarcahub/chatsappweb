@@ -63,6 +63,7 @@ import {
   calculateWhatsAppWindowState,
   classifyWhatsAppChannel,
   getLatestEligibleInteractionMs,
+  getNextWindowTickDelayMs,
 } from '../../utils/whatsappWindow';
 import { MoveDealOptions, UpdateDealPayload, CRMActionResult } from '../../hooks/useCRM';
 
@@ -94,7 +95,10 @@ interface CRMDealDetailDrawerProps {
   channel?: ChannelSummary | null;
   windowSnapshot?: WhatsAppWindowSnapshot;
   isWindowLoading?: boolean;
-  onLoadConversationMessages?: (conversationId: string) => void | Promise<void>;
+  onLoadConversationMessages?: (
+    conversationId: string,
+    options?: { ifMissing?: boolean; minFreshMs?: number }
+  ) => void | Promise<void>;
   onRefreshWindow?: (
     conversationId: string,
     options?: { channelId?: string | null; accountId?: string | null }
@@ -178,6 +182,7 @@ export const CRMDealDetailDrawer: React.FC<CRMDealDetailDrawerProps> = ({
   const [isSendingQuickMsg, setIsSendingQuickMsg] = useState(false);
   const [quickMsgError, setQuickMsgError] = useState<string | null>(null);
   const [quickMsgFeedback, setQuickMsgFeedback] = useState<string | null>(null);
+  const [windowNowMs, setWindowNowMs] = useState<number>(() => currentTimeMs ?? Date.now());
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const noteInputRef = useRef<HTMLTextAreaElement | null>(null);
   const audioRecorder = useAudioRecorder(deal?.conversationId || null);
@@ -251,8 +256,9 @@ export const CRMDealDetailDrawer: React.FC<CRMDealDetailDrawerProps> = ({
 
     let cancelled = false;
     if (onLoadConversationMessages) {
-      setIsLoadingChat(true);
-      Promise.resolve(onLoadConversationMessages(convId))
+      const hasCachedMsgs = conversationMessages.length > 0;
+      if (!hasCachedMsgs) setIsLoadingChat(true);
+      Promise.resolve(onLoadConversationMessages(convId, { minFreshMs: 60_000 }))
         .catch(() => {
           // Best-effort preview load
         })
@@ -298,7 +304,7 @@ export const CRMDealDetailDrawer: React.FC<CRMDealDetailDrawerProps> = ({
   }, [deal?.conversationId, visibleMessages.length, isChatExpanded, isDetailsExpanded, isNotesExpanded]);
 
   const effectiveNowMs =
-    currentTimeMs ?? Date.now() + (windowSnapshot?.serverNowOffsetMs ?? 0);
+    currentTimeMs ?? windowNowMs + (windowSnapshot?.serverNowOffsetMs ?? 0);
 
   const channelClassification = windowSnapshot
     ? windowSnapshot.channelClassification
@@ -307,7 +313,9 @@ export const CRMDealDetailDrawer: React.FC<CRMDealDetailDrawerProps> = ({
   const isOfficialWindowApplicable = channelClassification === 'meta_official';
   const latestEligibleFromMessages = useMemo(
     () =>
-      isOfficialWindowApplicable && windowSnapshot?.source !== 'rpc'
+      isOfficialWindowApplicable &&
+      windowSnapshot?.source !== 'rpc' &&
+      windowSnapshot?.source !== 'realtime'
         ? getLatestEligibleInteractionMs(conversationMessages, effectiveNowMs)
         : null,
     [isOfficialWindowApplicable, windowSnapshot?.source, conversationMessages, effectiveNowMs]
@@ -337,6 +345,26 @@ export const CRMDealDetailDrawer: React.FC<CRMDealDetailDrawerProps> = ({
     latestEligibleFromMessages,
     effectiveNowMs,
     isWindowLoading,
+  ]);
+
+  // Atualiza localmente apenas no próximo minuto completo / transição de 2h / expiração exata
+  useEffect(() => {
+    if (currentTimeMs !== undefined) return;
+    if (!isOfficialWindowApplicable || !deal?.conversationId) return;
+    const delayMs = getNextWindowTickDelayMs(windowState);
+    if (delayMs === null) return;
+    const timer = window.setTimeout(() => {
+      setWindowNowMs(Date.now());
+    }, delayMs);
+    return () => window.clearTimeout(timer);
+  }, [
+    currentTimeMs,
+    isOfficialWindowApplicable,
+    deal?.conversationId,
+    windowState.status,
+    windowState.expiresAtMs,
+    windowState.isExpired,
+    windowState.isLoading,
   ]);
 
   if (!deal) return null;

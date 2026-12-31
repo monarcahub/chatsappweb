@@ -3,7 +3,14 @@ import { ChannelSummary } from './channelDisplay';
 
 export const WHATSAPP_24H_WINDOW_MS = 24 * 60 * 60 * 1000;
 export const WHATSAPP_WARNING_THRESHOLD_MS = 2 * 60 * 60 * 1000;
-export const WHATSAPP_WINDOW_CACHE_TTL_MS = 60 * 1000;
+/** TTL para exibição em tela enquanto a janela está aberta e longe da expiração (revalidação guiada por expires_at + Realtime). */
+export const WHATSAPP_WINDOW_CACHE_TTL_MS = 10 * 60 * 1000;
+/** TTL mais longo para canais sabidamente não-oficiais ou não-WhatsApp (invalidado via Realtime de channels). */
+export const WHATSAPP_WINDOW_NON_APPLICABLE_TTL_MS = 15 * 60 * 1000;
+/** TTL curto de retry quando o provedor retorna 'unknown'. */
+export const WHATSAPP_WINDOW_UNKNOWN_RETRY_TTL_MS = 15 * 1000;
+/** Margem de segurança antes da expiração para considerar cache válido em tela. */
+export const WHATSAPP_WINDOW_EXPIRY_MARGIN_MS = 60 * 1000;
 export const MIN_VALID_META_TIMESTAMP_MS = Date.UTC(2010, 0, 1);
 
 export const WHATSAPP_WINDOW_EXPIRED_MESSAGE =
@@ -34,6 +41,86 @@ export interface WhatsAppWindowSnapshot {
   source: 'rpc' | 'fallback_query' | 'realtime' | 'memory';
   checkedAtMs: number;
   seq: number;
+  accountId?: string | null;
+  channelId?: string | null;
+}
+
+/**
+ * Avalia se um snapshot em cache pode ser reutilizado com segurança sem nova RPC.
+ * - Para envio (forSend=true) em canais meta_official ou unknown: SEMPRE revalida no servidor
+ *   para impedir envios fora da janela por cache desatualizado.
+ * - Para exibição (forSend=false): utiliza expires_at + server_now localmente, mantendo o cache
+ *   ativo enquanto estiver válido ou até receber nova interação elegível via Realtime.
+ */
+export function isWindowSnapshotCacheValid(
+  snapshot: WhatsAppWindowSnapshot | undefined | null,
+  options?: { forSend?: boolean; nowMs?: number }
+): boolean {
+  if (!snapshot) return false;
+  const nowMs = options?.nowMs ?? Date.now();
+  const ageMs = nowMs - snapshot.checkedAtMs;
+  if (ageMs < 0) return false;
+
+  if (snapshot.channelClassification === 'unknown') {
+    if (options?.forSend) return false;
+    return ageMs < WHATSAPP_WINDOW_UNKNOWN_RETRY_TTL_MS;
+  }
+
+  if (!snapshot.isApplicable) {
+    // Canais não-WhatsApp e não-oficiais (invalidados em Realtime quando channels muda)
+    const maxNonAppAge = options?.forSend
+      ? WHATSAPP_WINDOW_CACHE_TTL_MS
+      : WHATSAPP_WINDOW_NON_APPLICABLE_TTL_MS;
+    return ageMs < maxNonAppAge;
+  }
+
+  // Para envio em canal oficial da Meta, força sempre validação definitiva no servidor.
+  if (options?.forSend) {
+    return false;
+  }
+
+  // Para exibição em canal oficial da Meta: evita polling constante usando expires_at + server_now
+  if (snapshot.source === 'memory') {
+    return false;
+  }
+
+  if (ageMs >= WHATSAPP_WINDOW_CACHE_TTL_MS) {
+    return false;
+  }
+
+  const syncedNowMs = nowMs + snapshot.serverNowOffsetMs;
+  const expiresAt =
+    snapshot.expiresAtMs ??
+    (snapshot.lastInteractionAtMs !== null
+      ? snapshot.lastInteractionAtMs + WHATSAPP_24H_WINDOW_MS
+      : null);
+
+  // Se já expirou e foi validada por fonte autoritativa (RPC/Realtime/fallback),
+  // mantém em cache até nova interação elegível via Realtime ou expiração do TTL.
+  if (expiresAt === null || expiresAt <= syncedNowMs) {
+    return true;
+  }
+
+  // Se estiver aberta e prestes a expirar (< 60s), permite revalidação quando requisitado após margem
+  return expiresAt - syncedNowMs > WHATSAPP_WINDOW_EXPIRY_MARGIN_MS;
+}
+
+/** Compara se dois snapshots produzem exatamente o mesmo estado efetivo (evita re-renders inúteis). */
+export function areWindowSnapshotsEqual(
+  a: WhatsAppWindowSnapshot | undefined | null,
+  b: WhatsAppWindowSnapshot | undefined | null
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.channelClassification === b.channelClassification &&
+    a.isApplicable === b.isApplicable &&
+    a.lastInteractionAtMs === b.lastInteractionAtMs &&
+    a.expiresAtMs === b.expiresAtMs &&
+    a.source === b.source &&
+    a.accountId === b.accountId &&
+    a.channelId === b.channelId
+  );
 }
 
 export interface WhatsAppWindowState {

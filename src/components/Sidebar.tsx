@@ -91,6 +91,17 @@ interface SidebarProps {
   onUpdateContact?: (id: string, data: { name: string; phone?: string }) => void;
   subscriptionStatus?: AccountSubscriptionStatus | null;
   onOpenSubscription?: () => void;
+  hasMoreConversations?: boolean;
+  isLoadingMoreConversations?: boolean;
+  isSearchingConversations?: boolean;
+  onLoadMoreConversations?: () => void | Promise<void>;
+  onSearchRemoteConversations?: (params: {
+    searchTerm?: string;
+    filter?: 'all' | 'unread' | 'human' | 'favorites' | 'groups';
+    channelId?: string;
+    channelIds?: string[];
+    archived?: boolean;
+  }) => void | Promise<void>;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -132,6 +143,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onUpdateContact,
   subscriptionStatus,
   onOpenSubscription,
+  hasMoreConversations = false,
+  isLoadingMoreConversations = false,
+  isSearchingConversations = false,
+  onLoadMoreConversations,
+  onSearchRemoteConversations,
 }) => {
   const [isViewingArchived, setIsViewingArchived] = useState(false);
   const [showNotificationBanner, setShowNotificationBanner] = useState(() => {
@@ -310,6 +326,57 @@ export const Sidebar: React.FC<SidebarProps> = ({
       }
     }
   }, [connectedChannelsList, selectedChannel, onChannelChange]);
+
+  const matchingRemoteChannelIds = useMemo(() => {
+    if (selectedChannel === 'all') return [];
+    const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    const target = connectedChannelsList.find(
+      (c) => c.id === selectedChannel || c.name === selectedChannel
+    );
+    if (target && uuidRegex.test(String(target.id))) {
+      return [String(target.id)];
+    }
+    const byType = allKnownChannels
+      .filter((c) => c.type === selectedChannel && uuidRegex.test(String(c.id || '')))
+      .map((c) => String(c.id));
+    if (byType.length > 0) return byType;
+    return uuidRegex.test(selectedChannel) ? [selectedChannel] : [];
+  }, [selectedChannel, connectedChannelsList, allKnownChannels]);
+
+  // Busca remota sob demanda para garantir que pesquisa e filtros considerem conversas além das 200 iniciais
+  useEffect(() => {
+    if (!onSearchRemoteConversations || !currentAccount?.id) return;
+    const trimmedSearch = searchTerm.trim();
+    const shouldQueryRemote =
+      trimmedSearch.length > 0 ||
+      selectedFilter === 'unread' ||
+      selectedFilter === 'human' ||
+      matchingRemoteChannelIds.length > 0 ||
+      isViewingArchived;
+
+    if (!shouldQueryRemote) return;
+
+    const delayMs = trimmedSearch.length > 0 ? 300 : 0;
+    const timer = window.setTimeout(() => {
+      void onSearchRemoteConversations({
+        searchTerm: trimmedSearch,
+        filter: selectedFilter,
+        channelIds: matchingRemoteChannelIds,
+        archived: isViewingArchived,
+      });
+    }, delayMs);
+
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [
+    onSearchRemoteConversations,
+    currentAccount?.id,
+    searchTerm,
+    selectedFilter,
+    matchingRemoteChannelIds,
+    isViewingArchived,
+  ]);
 
   // Separação de conversas arquivadas vs ativas
   const archivedConversations = conversations.filter((c) => c.isArchived);
@@ -1327,8 +1394,26 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </div>
         )}
 
+        {isSearchingConversations && (
+          <div
+            id="sidebar-remote-search-indicator"
+            className={`px-3 py-1.5 text-[11px] flex items-center justify-center gap-2 border-b ${
+              darkMode
+                ? 'bg-[#182229] text-[#8696a0] border-[#222e35]/60'
+                : 'bg-[#f5f6f6] text-[#667781] border-[#e9edef]'
+            }`}
+          >
+            <span className="w-3 h-3 rounded-full border-2 border-[#00a884] border-t-transparent animate-spin" />
+            <span>Buscando conversas no servidor...</span>
+          </div>
+        )}
         {sortedConversations.length === 0 ? (
-          isViewingArchived ? (
+          isSearchingConversations ? (
+            <div className="p-8 text-center text-xs text-[#8696a0] flex flex-col items-center justify-center gap-2">
+              <span className="w-5 h-5 rounded-full border-2 border-[#00a884] border-t-transparent animate-spin" />
+              <p className="font-medium">Buscando conversas...</p>
+            </div>
+          ) : isViewingArchived ? (
             <div className="p-8 text-center text-xs text-[#8696a0] flex flex-col items-center justify-center space-y-3">
               <div className="w-12 h-12 rounded-full bg-gray-500/10 flex items-center justify-center text-[#8696a0]">
                 <Archive className="w-6 h-6" />
@@ -1641,6 +1726,30 @@ export const Sidebar: React.FC<SidebarProps> = ({
               </div>
             );
           })
+        )}
+        {!isViewingArchived && hasMoreConversations && onLoadMoreConversations && (
+          <div className="px-3 py-3 flex justify-center">
+            <button
+              type="button"
+              id="btn-load-more-conversations"
+              disabled={isLoadingMoreConversations}
+              onClick={() => void onLoadMoreConversations()}
+              className={`w-full py-2 px-3 rounded-lg text-xs font-semibold border transition-colors flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${
+                darkMode
+                  ? 'bg-[#202c33] hover:bg-[#2a3942] text-[#00a884] border-[#313d45]'
+                  : 'bg-[#f5f6f6] hover:bg-[#e9edef] text-[#008069] border-[#d1d7db]'
+              }`}
+            >
+              {isLoadingMoreConversations ? (
+                <>
+                  <span className="w-3.5 h-3.5 rounded-full border-2 border-[#00a884] border-t-transparent animate-spin" />
+                  <span>Carregando mais conversas...</span>
+                </>
+              ) : (
+                <span>Carregar mais conversas</span>
+              )}
+            </button>
+          </div>
         )}
       </div>
 

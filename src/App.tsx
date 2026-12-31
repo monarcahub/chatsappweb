@@ -191,8 +191,16 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
     lastCustomerInteractionByConv,
     windowSnapshotsByConv,
     windowLoadingByConv,
+    hasMoreMessagesByConv,
+    loadingMoreMessagesByConv,
+    hasMoreConversations,
+    isLoadingMoreConversations,
+    isSearchingConversations,
     refreshWhatsAppWindow,
     loadMessagesForConversation,
+    loadOlderMessages,
+    loadMoreConversations,
+    searchAndFilterConversations,
   } = useSupabaseChat(null, currentAccount?.id || '', user, availableAccounts);
 
   const {
@@ -351,6 +359,8 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
       ),
     [availableAccounts]
   );
+  const authorizedAccountIdsKey = authorizedAccountIds.join(',');
+  const channelsFetchInFlightRef = useRef<Promise<void> | null>(null);
 
   const {
     subscriptionStatus,
@@ -366,74 +376,96 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
     setSelectedId(null);
   };
 
-  // Consulta canais reais vinculados à empresa no Supabase
+  // Consulta canais reais vinculados à empresa no Supabase (com deduplicação de requisições em voo)
   const refreshChannelsCount = async () => {
     if (!currentAccount?.id) {
       setChannelsCount(0);
       setConnectedChannels([]);
       return;
     }
+    if (channelsFetchInFlightRef.current) {
+      return channelsFetchInFlightRef.current;
+    }
 
-    try {
-      await ensureSupabaseConfig();
+    const run = (async () => {
+      try {
+        await ensureSupabaseConfig();
 
-      // 1. Consulta direta ao Supabase
-      if (isSupabaseConfigured) {
-        let query = supabase.from('channels').select('id, account_id, name, type, is_active, config');
-        if (currentAccount.id === 'all') {
-          if (authorizedAccountIds.length > 0) {
-            query = query.in('account_id', authorizedAccountIds);
+        // 1. Consulta direta ao Supabase
+        if (isSupabaseConfigured) {
+          let query = supabase.from('channels').select('id, account_id, name, type, is_active, config');
+          if (currentAccount.id === 'all') {
+            if (authorizedAccountIds.length > 0) {
+              query = query.in('account_id', authorizedAccountIds);
+            } else {
+              setChannelsCount(0);
+              setConnectedChannels([]);
+              return;
+            }
+          } else if (UUID_REGEX_APP.test(currentAccount.id.trim())) {
+            query = query.eq('account_id', currentAccount.id.trim());
           } else {
             setChannelsCount(0);
             setConnectedChannels([]);
             return;
           }
-        } else if (UUID_REGEX_APP.test(currentAccount.id.trim())) {
-          query = query.eq('account_id', currentAccount.id.trim());
-        } else {
-          setChannelsCount(0);
-          setConnectedChannels([]);
-          return;
+
+          const { data, error } = await query;
+          if (!error && Array.isArray(data)) {
+            setChannelsCount(data.length);
+            setConnectedChannels(data as any);
+            return;
+          }
         }
 
-        const { data, error } = await query;
-        if (!error && Array.isArray(data)) {
-          setChannelsCount(data.length);
-          setConnectedChannels(data as any);
-          return;
+        // 2. Fallback para rota backend
+        const queryParams = new URLSearchParams();
+        queryParams.set('account_id', currentAccount.id);
+        if (authorizedAccountIds.length > 0) {
+          queryParams.set('account_ids', authorizedAccountIds.join(','));
+        }
+
+        const res = await fetch(`/api/channels?${queryParams.toString()}`);
+        if (res.ok) {
+          const data = await res.json();
+          const chs = Array.isArray(data.channels) ? data.channels : [];
+          setChannelsCount(chs.length);
+          setConnectedChannels(chs);
+        }
+      } catch (e) {
+        console.warn('Erro ao consultar canais:', e);
+      } finally {
+        if (channelsFetchInFlightRef.current === run) {
+          channelsFetchInFlightRef.current = null;
         }
       }
+    })();
 
-      // 2. Fallback para rota backend
-      const queryParams = new URLSearchParams();
-      queryParams.set('account_id', currentAccount.id);
-      if (authorizedAccountIds.length > 0) {
-        queryParams.set('account_ids', authorizedAccountIds.join(','));
-      }
-
-      const res = await fetch(`/api/channels?${queryParams.toString()}`);
-      if (res.ok) {
-        const data = await res.json();
-        const chs = Array.isArray(data.channels) ? data.channels : [];
-        setChannelsCount(chs.length);
-        setConnectedChannels(chs);
-      }
-    } catch (e) {
-      console.warn('Erro ao consultar canais:', e);
-    }
+    channelsFetchInFlightRef.current = run;
+    return run;
   };
 
   useEffect(() => {
-    refreshChannelsCount();
+    void refreshChannelsCount();
 
     if (!isSupabaseConfigured || !currentAccount?.id) return;
+    const accId = currentAccount.id.trim();
+    const filter =
+      accId !== 'all' && UUID_REGEX_APP.test(accId)
+        ? `account_id=eq.${accId}`
+        : authorizedAccountIds.length === 1
+        ? `account_id=eq.${authorizedAccountIds[0]}`
+        : authorizedAccountIds.length > 1 && authorizedAccountIds.length <= 100
+        ? `account_id=in.(${authorizedAccountIds.join(',')})`
+        : undefined;
+
     const sub = supabase
-      .channel(`channels-app-realtime-${currentAccount.id}-${Date.now()}`)
+      .channel(`channels-app-realtime-${accId}-${Date.now()}`)
       .on(
         'postgres_changes',
-        { event: '*', schema: 'public', table: 'channels' },
+        { event: '*', schema: 'public', table: 'channels', ...(filter ? { filter } : {}) },
         () => {
-          refreshChannelsCount();
+          void refreshChannelsCount();
         }
       )
       .subscribe();
@@ -441,7 +473,7 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
     return () => {
       supabase.removeChannel(sub);
     };
-  }, [currentAccount?.id, availableAccounts]);
+  }, [currentAccount?.id, authorizedAccountIdsKey]);
 
   // 1. Carregamento do SDK JavaScript da Meta
   const META_APP_ID = '1322580525486349';
@@ -525,8 +557,7 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
     enabled:
       activeRailTab === 'crm' ||
       activeRailTab === 'settings' ||
-      chatDealModalState.isOpen ||
-      isRightPanelOpen,
+      chatDealModalState.isOpen,
   });
 
   // Carrega e mantém sincronizado o contexto oficial do CRM (deals, crm_pipelines, crm_stages) para a conversa aberta
@@ -1184,6 +1215,11 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
               onUpdateContact={updateContact}
               subscriptionStatus={subscriptionStatus}
               onOpenSubscription={handleOpenSubscription}
+              hasMoreConversations={hasMoreConversations}
+              isLoadingMoreConversations={isLoadingMoreConversations}
+              isSearchingConversations={isSearchingConversations}
+              onLoadMoreConversations={loadMoreConversations}
+              onSearchRemoteConversations={searchAndFilterConversations}
             />
           )}
         </div>
@@ -1267,6 +1303,21 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
               onRetryQuickReplies={(accountId) => void refreshAccountQuickReplies(accountId)}
               onOpenQuickRepliesManager={openQuickRepliesManager}
               connectedChannels={connectedChannels}
+              hasMoreMessages={
+                selectedConversation
+                  ? Boolean(hasMoreMessagesByConv[selectedConversation.id])
+                  : false
+              }
+              isLoadingOlderMessages={
+                selectedConversation
+                  ? Boolean(loadingMoreMessagesByConv[selectedConversation.id])
+                  : false
+              }
+              onLoadOlderMessages={
+                selectedConversation
+                  ? () => void loadOlderMessages(selectedConversation.id)
+                  : undefined
+              }
             />
           )}
         </div>

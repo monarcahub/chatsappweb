@@ -162,7 +162,10 @@ interface CRMViewProps {
   conversations?: Conversation[];
   windowSnapshotsByConv?: Record<string, WhatsAppWindowSnapshot>;
   windowLoadingByConv?: Record<string, boolean>;
-  onLoadConversationMessages?: (conversationId: string) => void | Promise<void>;
+  onLoadConversationMessages?: (
+    conversationId: string,
+    options?: { ifMissing?: boolean; minFreshMs?: number }
+  ) => void | Promise<void>;
   onRefreshWindow?: (
     conversationId: string,
     options?: { channelId?: string | null; accountId?: string | null }

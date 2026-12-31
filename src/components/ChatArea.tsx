@@ -144,6 +144,12 @@ interface ChatAreaProps {
   isWindowLoading?: boolean;
   /** Timestamp atual opcional (útil para testes determinísticos/SSR). */
   currentTimeMs?: number;
+  /** Indica se existem mensagens mais antigas para carregar sob demanda. */
+  hasMoreMessages?: boolean;
+  /** Indica carregamento de página anterior de mensagens. */
+  isLoadingOlderMessages?: boolean;
+  /** Carrega página anterior de mensagens sob demanda. */
+  onLoadOlderMessages?: () => void;
 }
 
 export const ChatArea: React.FC<ChatAreaProps> = ({
@@ -178,6 +184,9 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   windowSnapshot,
   isWindowLoading = false,
   currentTimeMs,
+  hasMoreMessages = false,
+  isLoadingOlderMessages = false,
+  onLoadOlderMessages,
 }) => {
   const [inputText, setInputText] = useState('');
   const [windowNowMs, setWindowNowMs] = useState<number>(() => currentTimeMs ?? Date.now());
@@ -301,14 +310,32 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   const [isSelectionMode, setIsSelectionMode] = useState(false);
   const [selectedMessageIds, setSelectedMessageIds] = useState<string[]>([]);
 
-  // Atualização dinâmica de horário (permite virada de meia-noite sem recarregar a tela)
+  // Atualiza separadores de data apenas na virada da meia-noite (evita re-renderizar todo o ChatArea a cada 30s)
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
 
   useEffect(() => {
-    const timer = setInterval(() => {
-      setNowTick(Date.now());
-    }, 30000);
-    return () => clearInterval(timer);
+    let timerId: number | null = null;
+    const scheduleMidnightTick = () => {
+      const now = new Date();
+      const nextMidnight = new Date(
+        now.getFullYear(),
+        now.getMonth(),
+        now.getDate() + 1,
+        0,
+        0,
+        1,
+        0
+      );
+      const delayMs = Math.max(60_000, nextMidnight.getTime() - now.getTime());
+      timerId = window.setTimeout(() => {
+        setNowTick(Date.now());
+        scheduleMidnightTick();
+      }, delayMs);
+    };
+    scheduleMidnightTick();
+    return () => {
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
   }, []);
 
   const fallbackConvDate = conversation?.lastMessageAt || conversation?.updatedAt;
@@ -435,7 +462,9 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     currentTimeMs ?? (windowNowMs + (windowSnapshot?.serverNowOffsetMs ?? 0));
   const latestEligibleFromMessages = React.useMemo(
     () =>
-      isOfficialWhatsAppWindowApplicable && windowSnapshot?.source !== 'rpc'
+      isOfficialWhatsAppWindowApplicable &&
+      windowSnapshot?.source !== 'rpc' &&
+      windowSnapshot?.source !== 'realtime'
         ? getLatestEligibleInteractionMs(messages, effectiveNowMs)
         : null,
     [isOfficialWhatsAppWindowApplicable, windowSnapshot?.source, messages, effectiveNowMs]
@@ -499,13 +528,23 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
       setWindowNowMs(Date.now());
     }, delayMs);
     return () => window.clearTimeout(timer);
-  }, [currentTimeMs, isOfficialWhatsAppWindowApplicable, windowState]);
+  }, [
+    currentTimeMs,
+    isOfficialWhatsAppWindowApplicable,
+    windowState.status,
+    windowState.expiresAtMs,
+    windowState.isExpired,
+    windowState.isLoading,
+  ]);
 
-  // Atualiza relógio local imediatamente ao receber nova mensagem elegível ou trocar conversa
+  // Atualiza relógio local apenas ao trocar de conversa ou receber interação elegível mais recente
+  const prevWindowSyncKeyRef = useRef<string>('');
   useEffect(() => {
-    if (currentTimeMs === undefined && isOfficialWhatsAppWindowApplicable) {
-      setWindowNowMs(Date.now());
-    }
+    if (currentTimeMs !== undefined || !isOfficialWhatsAppWindowApplicable) return;
+    const key = `${conversation?.id || ''}:${effectiveLastInteractionMs ?? 'none'}`;
+    if (prevWindowSyncKeyRef.current === key) return;
+    prevWindowSyncKeyRef.current = key;
+    setWindowNowMs(Date.now());
   }, [currentTimeMs, isOfficialWhatsAppWindowApplicable, conversation?.id, effectiveLastInteractionMs]);
 
   const showToast = useCallback((msg: string) => {
@@ -1852,6 +1891,25 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
             </span>
           </div>
         </div>
+
+        {/* Carregar mensagens anteriores sob demanda */}
+        {hasMoreMessages && onLoadOlderMessages && (
+          <div className="flex justify-center my-1.5">
+            <button
+              type="button"
+              id="btn-load-older-messages"
+              onClick={onLoadOlderMessages}
+              disabled={isLoadingOlderMessages}
+              className={`text-[11px] px-3 py-1 rounded-full font-medium transition-colors border ${
+                darkMode
+                  ? 'bg-[#202c33] hover:bg-[#2a3942] text-[#8696a0] border-[#2a3942] disabled:opacity-60'
+                  : 'bg-white hover:bg-[#f0f2f5] text-[#54656f] border-[#e2e8f0] disabled:opacity-60'
+              }`}
+            >
+              {isLoadingOlderMessages ? 'Carregando...' : 'Carregar mensagens anteriores'}
+            </button>
+          </div>
+        )}
 
         {/* Histórico das Mensagens */}
         {chronologicalMessages.map((msg, index) => {
