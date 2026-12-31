@@ -1,7 +1,6 @@
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import {
   AlertCircle,
-  AlertTriangle,
   ArrowDown,
   ArrowUp,
   ArrowUpDown,
@@ -871,27 +870,6 @@ export const ChannelReportsSection: React.FC<ChannelReportsSectionProps> = ({
             </div>
           </div>
 
-          {/* Avisos de Integridade dos Dados */}
-          {totals && report.status === 'ready' && totals.divergentMessagesCount > 0 && (
-            <div
-              id="report-divergent-warning"
-              className={`p-3 rounded-xl border flex items-start gap-2.5 text-xs ${
-                darkMode
-                  ? 'bg-amber-950/25 border-amber-500/35 text-amber-200'
-                  : 'bg-amber-50 border-amber-200 text-amber-900'
-              }`}
-            >
-              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-              <span>
-                <strong>{NUMBER_FORMATTER.format(totals.divergentMessagesCount)}</strong>{' '}
-                {totals.divergentMessagesCount === 1
-                  ? 'mensagem possui canal divergente ou não associado'
-                  : 'mensagens possuem canal divergente ou não associado'}{' '}
-                entre <code className="font-mono">messages</code> e <code className="font-mono">conversations</code> (contabilizadas por empresa e período, pois não há canal confiável para aplicar filtro de canal, e não atribuídas silenciosamente a nenhum canal).
-              </span>
-            </div>
-          )}
-
           {/* Gráfico de Barras Horizontais Empilhadas */}
           <div className={`p-4 rounded-xl border space-y-4 ${cardSurface}`}>
             <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
@@ -1250,38 +1228,19 @@ export const ChannelReportsSection: React.FC<ChannelReportsSectionProps> = ({
             </div>
           </div>
 
-          {/* Nota metodológica e transparência de contabilização */}
+          {/* Nota discreta sobre critério de contabilização */}
           <div
-            className={`p-3.5 rounded-xl border text-[11px] flex items-start gap-2.5 ${
+            id="report-client-scope-note"
+            className={`px-3 py-2 rounded-lg border text-[11px] flex items-center gap-2 ${
               darkMode
-                ? 'bg-[#182229]/70 border-[#2f3b43] text-[#8696a0]'
-                : 'bg-[#f5f6f6] border-[#e9edef] text-[#54656f]'
+                ? 'bg-[#182229]/50 border-[#2f3b43]/70 text-[#8696a0]'
+                : 'bg-[#f5f6f6]/80 border-[#e9edef] text-[#667781]'
             }`}
           >
-            <Info className="w-4 h-4 text-[#00a884] shrink-0 mt-0.5" />
-            <div className="space-y-1 leading-relaxed">
-              <p>
-                <strong>Integridade da contagem:</strong> eventos técnicos e mensagens de sistema, bem como envios pendentes ou com falha, são desconsiderados. Histórico de canais inativos é preservado. O indicador <em>Respostas da IA</em> reflete o volume operacional do período e não substitui a apuração oficial da franquia contratada exibida em <em>Minha Assinatura</em>.
-              </p>
-              {totals &&
-                report.status === 'ready' &&
-                (totals.excludedSystemCount > 0 ||
-                  totals.excludedPendingOrFailedCount > 0 ||
-                  totals.unknownSenderCount > 0) && (
-                  <p id="report-excluded-counts-note">
-                    Desconsiderados no período (nos canais exibidos):{' '}
-                    <strong>{NUMBER_FORMATTER.format(totals.excludedSystemCount)}</strong> evento(s) técnico(s)/sistema ·{' '}
-                    <strong>{NUMBER_FORMATTER.format(totals.excludedPendingOrFailedCount)}</strong> envio(s) pendente(s)/falho(s) ou sem confirmação
-                    {totals.unknownSenderCount > 0 && (
-                      <>
-                        {' '}·{' '}
-                        <strong>{NUMBER_FORMATTER.format(totals.unknownSenderCount)}</strong> remetente(s) não classificado(s)
-                      </>
-                    )}
-                    .
-                  </p>
-                )}
-            </div>
+            <Info className="w-3.5 h-3.5 text-[#00a884] shrink-0" />
+            <p className="leading-relaxed">
+              Este relatório considera mensagens válidas e associadas aos canais. Histórico de canais inativos é preservado. O indicador <em>Respostas da IA</em> reflete o volume operacional do período e não substitui a apuração oficial da franquia em <em>Minha Assinatura</em>.
+            </p>
           </div>
         </>
       )}

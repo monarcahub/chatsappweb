@@ -691,29 +691,12 @@ export function buildChannelReportCsv(
       .join(SEP)
   );
 
-  if (report.totals.divergentMessagesCount > 0 || report.totals.unknownSenderCount > 0) {
-    lines.push('');
-  }
-  if (report.totals.divergentMessagesCount > 0) {
-    lines.push(
-      [
-        'Aviso de integridade',
-        `Mensagens com canal divergente ou não associado (contabilizadas por empresa e período, não atribuídas a nenhum canal): ${report.totals.divergentMessagesCount}`,
-      ]
-        .map(escapeCsvCell)
-        .join(SEP)
-    );
-  }
-  if (report.totals.unknownSenderCount > 0) {
-    lines.push(
-      [
-        'Aviso de remetentes',
-        `Mensagens com sender_type não reconhecido (não incluídas nos subtotais por canal): ${report.totals.unknownSenderCount}`,
-      ]
-        .map(escapeCsvCell)
-        .join(SEP)
-    );
-  }
+  lines.push('');
+  lines.push(
+    ['Observação', 'Este relatório considera mensagens válidas e associadas aos canais.']
+      .map(escapeCsvCell)
+      .join(SEP)
+  );
 
   return `${BOM}${lines.join(NL)}${NL}`;
 }

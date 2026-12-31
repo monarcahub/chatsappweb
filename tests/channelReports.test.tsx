@@ -232,9 +232,10 @@ test('buildChannelReportCsv gera CSV Excel PT-BR com BOM, ponto-e-vírgula, CRLF
   assert.equal(csv.includes("'=SUM(A1:A2); Loja"), true);
   assert.equal(csv.includes(';100,00;'), true);
   assert.equal(csv.includes('TOTAL GERAL;'), true);
-  assert.equal(csv.includes('Aviso de integridade;'), true);
-  assert.equal(csv.includes('contabilizadas por empresa e período'), true);
-  assert.equal(csv.includes('Aviso de remetentes;'), true);
+  assert.equal(csv.includes('Aviso de integridade;'), false);
+  assert.equal(csv.includes('Aviso de remetentes;'), false);
+  assert.equal(csv.includes('sender_type'), false);
+  assert.equal(csv.includes('Este relatório considera mensagens válidas e associadas aos canais.'), true);
 
   const filename = buildChannelReportCsvFilename('Clínica São Paulo!', range);
   assert.equal(filename.startsWith('relatorio-canais-clinica-sao-paulo-'), true);
@@ -255,7 +256,7 @@ test('CHANNEL_REPORTS_RPC_SQL impõe autorização multiempresa e permissões m�
   assert.equal(CHANNEL_REPORTS_RPC_SQL.includes("NOTIFY pgrst, 'reload schema'"), true);
 });
 
-test('ChannelReportsSection renderiza KPIs, gráfico empilhado, tabela, aviso de divergência e badge de coexistência', () => {
+test('ChannelReportsSection renderiza indicadores gerenciais sem avisos técnicos internos de banco', () => {
   const range = resolveReportDateRange('30d', {
     timeZone: 'America/Sao_Paulo',
     now: new Date('2026-12-31T12:00:00.000Z'),
@@ -308,10 +309,12 @@ test('ChannelReportsSection renderiza KPIs, gráfico empilhado, tabela, aviso de
   assert.equal(html.includes('kpi-total-messages'), true);
   assert.equal(html.includes('channel-stacked-chart'), true);
   assert.equal(html.includes('channel-reports-table'), true);
-  assert.equal(html.includes('report-divergent-warning'), true);
-  assert.equal(html.includes('contabilizadas por empresa e período'), true);
-  assert.equal(html.includes('report-excluded-counts-note'), true);
-  assert.equal(html.includes('remetente(s) não classificado(s)'), true);
+  assert.equal(html.includes('report-divergent-warning'), false);
+  assert.equal(html.includes('report-excluded-counts-note'), false);
+  assert.equal(html.includes('remetente(s) não classificado(s)'), false);
+  assert.equal(html.includes('canal divergente'), false);
+  assert.equal(html.includes('report-client-scope-note'), true);
+  assert.equal(html.includes('Este relatório considera mensagens válidas e associadas aos canais.'), true);
   assert.equal(html.includes('WhatsApp Oficial'), true);
   assert.equal(html.includes('Instagram Comercial'), true);
   assert.equal(html.includes('Inativo'), true);
