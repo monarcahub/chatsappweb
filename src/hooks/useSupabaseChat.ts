@@ -44,7 +44,9 @@ import {
 } from '../services/mediaStorage';
 import {
   buildOutgoingWebhookHeaders,
+  buildPendingMessageInsertPayload,
   evaluateOutgoingWebhookResponse,
+  normalizeChannelId,
 } from '../utils/outgoingWebhook';
 
 const ARCHIVED_STORAGE_KEY = 'chatsapp_archived_conv_ids';
@@ -3519,23 +3521,24 @@ export function useSupabaseChat(
         ...persistentStorageMeta,
       };
 
+      const resolvedChannelId = normalizeChannelId(channelId);
       let dbPersistError: string | null = null;
       let pendingRowReady = false;
       if (isSupabaseConfigured) {
         try {
-          const pendingInsertPayload: any = {
+          const pendingInsertPayload = buildPendingMessageInsertPayload({
             id: messageUuid,
-            account_id: resolvedAccountId,
-            conversation_id: convId,
-            sender_type: 'agent',
-            sender_name: senderName,
+            accountId: resolvedAccountId,
+            conversationId: convId,
+            channelId: resolvedChannelId,
+            senderType: 'agent',
+            senderName,
             content: msgContent,
-            media_url: persistedDbMediaUrl,
-            content_type: msgType,
-            created_at: nowIso,
-            status: 'pending',
+            mediaUrl: persistedDbMediaUrl,
+            contentType: msgType,
+            createdAt: nowIso,
             metadata: basePersistMetadata,
-          };
+          });
 
           const { error: insertErr } = await supabase
             .from('messages')
@@ -3623,7 +3626,7 @@ export function useSupabaseChat(
           const payload = {
             webhookUrl: OUTGOING_WEBHOOK_URL,
             conversation_id: convId,
-            channel_id: channelId,
+            channel_id: resolvedChannelId || '',
             contact_id: contactIdForPayload || undefined,
             contact_name: contactName,
             contact_phone: contactPhone,

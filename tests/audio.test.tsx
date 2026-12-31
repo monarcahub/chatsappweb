@@ -25,7 +25,9 @@ import {
 } from '../src/services/mediaStorage';
 import {
   buildOutgoingWebhookHeaders,
+  buildPendingMessageInsertPayload,
   evaluateOutgoingWebhookResponse,
+  normalizeChannelId,
 } from '../src/utils/outgoingWebhook';
 import { AudioPlayer } from '../src/components/AudioPlayer';
 import { CRMDealDetailDrawer } from '../src/components/crm/CRMDealDetailDrawer';
@@ -538,4 +540,46 @@ test('buildOutgoingWebhookHeaders inclui Authorization Bearer quando há token d
   assert.deepEqual(buildOutgoingWebhookHeaders(null), {
     'Content-Type': 'application/json',
   });
+});
+
+test('buildPendingMessageInsertPayload preserva channel_id real, identificadores e metadados do áudio sem URL temporária', () => {
+  const pendingPayload = buildPendingMessageInsertPayload({
+    id: MSG_1,
+    accountId: ACCOUNT_A,
+    conversationId: CONV_1,
+    channelId: `  ${CHANNEL_1}  `,
+    senderType: 'agent',
+    senderName: 'Atendente',
+    content: 'Mensagem de voz (0:12)',
+    mediaUrl: null,
+    contentType: 'audio',
+    createdAt: '2026-12-30T16:45:00.000Z',
+    metadata: {
+      agent_id: 'agent-1',
+      storage_provider: 'supabase',
+      storage_bucket: PRIVATE_AUDIO_BUCKET,
+      storage_path: `${ACCOUNT_A}/${CONV_1}/audio/${MSG_1}.ogg`,
+      mimeType: 'audio/ogg',
+      durationSeconds: 12,
+    },
+  });
+
+  assert.equal(pendingPayload.id, MSG_1);
+  assert.equal(pendingPayload.account_id, ACCOUNT_A);
+  assert.equal(pendingPayload.conversation_id, CONV_1);
+  assert.equal(pendingPayload.channel_id, CHANNEL_1);
+  assert.equal(pendingPayload.sender_type, 'agent');
+  assert.equal(pendingPayload.content_type, 'audio');
+  assert.equal(pendingPayload.status, 'pending');
+  assert.equal(pendingPayload.media_url, null);
+  assert.equal(pendingPayload.metadata.storage_bucket, 'chat-audio');
+  assert.equal(
+    pendingPayload.metadata.storage_path,
+    `${ACCOUNT_A}/${CONV_1}/audio/${MSG_1}.ogg`
+  );
+
+  assert.equal(normalizeChannelId('all'), null);
+  assert.equal(normalizeChannelId('   '), null);
+  assert.equal(normalizeChannelId(undefined), null);
+  assert.equal(normalizeChannelId(CHANNEL_1), CHANNEL_1);
 });

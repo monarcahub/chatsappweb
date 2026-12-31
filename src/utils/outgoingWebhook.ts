@@ -102,3 +102,49 @@ export function buildOutgoingWebhookHeaders(accessToken?: string | null): Record
   return headers;
 }
 
+export interface PendingMessageInsertInput {
+  id: string;
+  accountId: string;
+  conversationId: string;
+  channelId?: string | null;
+  senderType?: string;
+  senderName: string;
+  content: string;
+  mediaUrl?: string | null;
+  contentType: string;
+  createdAt: string;
+  metadata: Record<string, any>;
+}
+
+export function normalizeChannelId(raw?: string | null): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === 'all') return null;
+  return trimmed;
+}
+
+/**
+ * Monta o payload do registro pendente em `public.messages` antes do disparo ao webhook,
+ * garantindo que `channel_id` real da conversa seja persistido junto ao `message_id`,
+ * `account_id`, `conversation_id`, `sender_type`, `content_type` e metadados.
+ */
+export function buildPendingMessageInsertPayload(
+  input: PendingMessageInsertInput
+): Record<string, any> {
+  return {
+    id: input.id,
+    account_id: input.accountId,
+    conversation_id: input.conversationId,
+    channel_id: normalizeChannelId(input.channelId),
+    sender_type: input.senderType || 'agent',
+    sender_name: input.senderName,
+    content: input.content,
+    media_url: input.mediaUrl ?? null,
+    content_type: input.contentType,
+    created_at: input.createdAt,
+    status: 'pending',
+    metadata: input.metadata,
+  };
+}
+
+
