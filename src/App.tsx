@@ -346,7 +346,10 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
   >([]);
   const [hasDismissedOnboarding, setHasDismissedOnboarding] = useState(false);
   const [toolsInitialSection, setToolsInitialSection] = useState<ToolsSection>('overview');
+  const [toolsActiveSection, setToolsActiveSection] = useState<ToolsSection>('overview');
   const [toolsSectionTrigger, setToolsSectionTrigger] = useState(0);
+  const isToolsReportsExpanded =
+    activeRailTab === 'tools' && toolsActiveSection === 'reports';
 
   const authorizedAccountIds = useMemo(
     () =>
@@ -1090,8 +1093,12 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
         {/* Left Sidebar: Conversations list / Conexões / Ferramentas / Settings */}
         <div
           className={`${
-            selectedId ? (isMobile ? 'hidden' : 'hidden xl:flex') : 'flex'
-          } flex-col flex-1 min-w-0 xl:flex-none xl:w-[380px] 2xl:w-[430px] xl:shrink-0 h-full`}
+            isToolsReportsExpanded
+              ? 'flex flex-1 min-w-0 h-full'
+              : `${
+                  selectedId ? (isMobile ? 'hidden' : 'hidden xl:flex') : 'flex'
+                } flex-col flex-1 min-w-0 xl:flex-none xl:w-[380px] 2xl:w-[430px] xl:shrink-0 h-full`
+          } flex-col`}
         >
           {activeRailTab === 'status' ? (
             <StatusSidebar
@@ -1130,6 +1137,7 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
               isSubscriptionLoading={isSubscriptionLoading}
               subscriptionError={subscriptionError}
               onRefreshSubscription={refreshSubscriptionStatus}
+              onSectionChange={setToolsActiveSection}
             />
           ) : activeRailTab === 'settings' ? (
             <SettingsSidebar
@@ -1227,7 +1235,13 @@ const AuthenticatedApp: React.FC<AuthenticatedAppProps> = ({
         {/* Central Area: Chat History & Input */}
         <div
           className={`${
-            !selectedId ? (isMobile ? 'hidden' : 'hidden xl:flex') : 'flex'
+            isToolsReportsExpanded
+              ? 'hidden'
+              : !selectedId
+              ? isMobile
+                ? 'hidden'
+                : 'hidden xl:flex'
+              : 'flex'
           } flex-1 flex flex-col h-full min-w-0`}
         >
           {channelsCount === 0 && !hasDismissedOnboarding && !selectedId ? (

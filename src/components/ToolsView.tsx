@@ -27,6 +27,7 @@ import { Account, AccountSubscriptionStatus, ToolsSection } from '../types';
 import { supabase, isSupabaseConfigured, ensureSupabaseConfig } from '../lib/supabase';
 import { formatSaoPauloFull } from '../utils/dateFormat';
 import { computeAiQuotaDisplay } from '../hooks/useSubscriptionStatus';
+import { ChannelReportsSection } from './reports/ChannelReportsSection';
 
 interface ToolsViewProps {
   darkMode: boolean;
@@ -40,6 +41,7 @@ interface ToolsViewProps {
   isSubscriptionLoading?: boolean;
   subscriptionError?: string | null;
   onRefreshSubscription?: () => void;
+  onSectionChange?: (section: ToolsSection) => void;
 }
 
 interface UsageMetrics {
@@ -68,12 +70,20 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
   isSubscriptionLoading = false,
   subscriptionError = null,
   onRefreshSubscription,
+  onSectionChange,
 }) => {
   const [activeSection, setActiveSection] = useState<ToolsSection>(initialSection);
+  const [reportsRefreshTrigger, setReportsRefreshTrigger] = useState<number>(0);
 
   useEffect(() => {
     setActiveSection(initialSection);
-  }, [initialSection, initialSectionTrigger]);
+    onSectionChange?.(initialSection);
+  }, [initialSection, initialSectionTrigger, onSectionChange]);
+
+  const handleChangeSection = (section: ToolsSection) => {
+    setActiveSection(section);
+    onSectionChange?.(section);
+  };
 
   const [metrics, setMetrics] = useState<UsageMetrics>({
     totalMessages: 0,
@@ -291,6 +301,7 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
           onClick={() => {
             loadRealMetrics();
             onRefreshSubscription?.();
+            setReportsRefreshTrigger((n) => n + 1);
           }}
           disabled={metrics.isLoading || isSubscriptionLoading}
           className={`p-2 rounded-full transition-colors cursor-pointer ${
@@ -314,7 +325,7 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
           return (
             <button
               key={item.id}
-              onClick={() => setActiveSection(item.id)}
+              onClick={() => handleChangeSection(item.id)}
               className={`flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-t-lg border-b-2 transition-all cursor-pointer whitespace-nowrap ${
                 isActive
                   ? darkMode
@@ -454,99 +465,11 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
         {/* SEÇÃO 2: RELATÓRIOS                                                 */}
         {/* =================================================================== */}
         {activeSection === 'reports' && (
-          <div className="space-y-4 animate-in fade-in duration-150">
-            {/* Distribuição Real de Mensagens */}
-            <div
-              className={`p-4 rounded-xl border ${
-                darkMode ? 'bg-[#202c33] border-[#2f3b43]' : 'bg-white border-[#e9edef]'
-              }`}
-            >
-              <h3 className="font-bold text-sm mb-3">Distribuição Real de Mensagens por Remetente</h3>
-              {metrics.totalMessages === 0 ? (
-                <p className="text-xs text-[#8696a0]">Nenhuma mensagem registrada ainda para gerar a distribuição.</p>
-              ) : (
-                <div className="space-y-3">
-                  {/* Barra consolidada */}
-                  <div className="h-3 rounded-full overflow-hidden flex bg-black/30">
-                    <div
-                      style={{
-                        width: `${Math.round((metrics.aiMessages / metrics.totalMessages) * 100)}%`,
-                      }}
-                      className="bg-purple-500 h-full transition-all"
-                      title={`IA: ${metrics.aiMessages}`}
-                    />
-                    <div
-                      style={{
-                        width: `${Math.round((metrics.agentMessages / metrics.totalMessages) * 100)}%`,
-                      }}
-                      className="bg-[#53bdeb] h-full transition-all"
-                      title={`Atendentes: ${metrics.agentMessages}`}
-                    />
-                    <div
-                      style={{
-                        width: `${Math.round((metrics.customerMessages / metrics.totalMessages) * 100)}%`,
-                      }}
-                      className="bg-amber-500 h-full transition-all"
-                      title={`Clientes: ${metrics.customerMessages}`}
-                    />
-                  </div>
-
-                  {/* Legenda com percentuais calculados reais */}
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-2 text-xs">
-                    <div className="flex items-center gap-2">
-                      <span className="w-3 h-3 rounded-full bg-purple-500 shrink-0" />
-                      <span>
-                        IA:{' '}
-                        <strong>
-                          {metrics.aiMessages} ({Math.round((metrics.aiMessages / metrics.totalMessages) * 100)}%)
-                        </strong>
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <span className="w-3 h-3 rounded-full bg-[#53bdeb] shrink-0" />
-                      <span>
-                        Atendentes:{' '}
-                        <strong>
-                          {metrics.agentMessages} ({Math.round((metrics.agentMessages / metrics.totalMessages) * 100)}%)
-                        </strong>
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <span className="w-3 h-3 rounded-full bg-amber-500 shrink-0" />
-                      <span>
-                        Clientes:{' '}
-                        <strong>
-                          {metrics.customerMessages} (
-                          {Math.round((metrics.customerMessages / metrics.totalMessages) * 100)}%)
-                        </strong>
-                      </span>
-                    </div>
-                  </div>
-                </div>
-              )}
-            </div>
-
-            {/* Módulos Analíticos Futuros */}
-            <div
-              className={`p-4 rounded-xl border border-dashed ${
-                darkMode ? 'bg-[#202c33]/50 border-[#2f3b43]' : 'bg-white/50 border-[#e9edef]'
-              }`}
-            >
-              <div className="flex items-center justify-between mb-2">
-                <div className="flex items-center gap-2">
-                  <BarChart3 className="w-4 h-4 text-[#8696a0]" />
-                  <h4 className="font-bold text-xs">Relatórios Analíticos Avançados & Exportação CSV</h4>
-                </div>
-                <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-[#374248] text-[#8696a0]">
-                  Em breve
-                </span>
-              </div>
-              <p className="text-xs text-[#8696a0] leading-relaxed">
-                Em implantação: tempo médio de resposta (TMR), taxa de resolução automática por IA, exportação de conversas
-                com filtros por tags e período.
-              </p>
-            </div>
-          </div>
+          <ChannelReportsSection
+            darkMode={darkMode}
+            currentAccount={currentAccount}
+            refreshTrigger={reportsRefreshTrigger}
+          />
         )}
 
         {/* =================================================================== */}
